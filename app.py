@@ -7,6 +7,7 @@ import io
 import gc
 import os
 import zipfile
+from zoneinfo import available_timezones
 from spotify_api import (
     get_spotify_client,
     batch_search_album_covers,
@@ -15,6 +16,7 @@ from spotify_api import (
     get_albums_for_cover_search,
     create_album_covers_zip,
 )
+from timezone_utils import localize_streaming_df, open_geoip_reader
 
 
 # ============================================================================
@@ -353,6 +355,32 @@ def create_top_podcasts_chart(top_shows: pd.Series, top_n: int = 20):
     # fig.update_coloraxes(showscale=False)
 
     return fig
+
+WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+HOUR_LABELS = [f"{(h % 12) or 12} {'AM' if h < 12 else 'PM'}" for h in range(24)]
+
+
+def create_weekday_hour_heatmap(matrix):
+    """Heatmap of hours played: rows = Sunday..Saturday, columns = hour of day.
+
+    `matrix` is a 7x24 array of hours played (row 0 = Sunday, col 0 = midnight).
+    """
+    fig = px.imshow(
+        matrix,
+        x=HOUR_LABELS,
+        y=WEEKDAY_NAMES,
+        color_continuous_scale='plasma',
+        aspect='auto',
+        labels={'x': 'Hour of day', 'y': 'Day of week', 'color': 'Hours played'},
+    )
+    fig.update_xaxes(side='top', tickangle=-45)
+    fig.update_traces(
+        hovertemplate='%{y}, %{x}<br>%{z:.1f} hours played<extra></extra>',
+        xgap=2, ygap=2,
+    )
+    fig.update_layout(height=450, coloraxis_colorbar=dict(title='Hours'))
+    return fig
+
 
 # TODO: Fix hover labels
 # TODO: Improve hover info
@@ -865,16 +893,32 @@ def create_artist_timeline_chart(df, top_artists, top_n, frequency):
 # DATA PROCESSING FUNCTIONS
 # ============================================================================
 
-# TODO: Figure out timezone stuff
+TZ_MODE_LABELS = {
+    "Auto (IP address + country)": "auto",
+    "UTC (as exported)": "utc",
+    "Fixed time zone": "fixed",
+}
+DEFAULT_GEOIP_PATH = os.environ.get("SPOTIFY_GEOIP_DB", "GeoLite2-City.mmdb")
+
+
+@st.cache_resource(show_spinner=False)
+def get_geoip_reader(mmdb_path):
+    """Open the GeoIP database once and reuse it. Returns None if unavailable."""
+    return open_geoip_reader(mmdb_path)
+
 
 @st.cache_data(show_spinner=False, ttl=3600)
-def load_and_process_chunk(_uploaded_file, file_signature, min_seconds=30):
+def load_and_process_chunk(_uploaded_file, file_signature, min_seconds=30,
+                           tz_mode="utc", default_tz="UTC", mmdb_path=None):
     """Load and process a single file chunk.
 
     `_uploaded_file` is prefixed with an underscore so Streamlit doesn't try
     (and fail) to hash it. 
     `file_signature` (name, size) stands in as the hashable cache key instead, so the 
     cache still correctly invalidates when the actual file content changes.
+
+    `tz_mode` is "utc", "fixed" or "auto". In "auto" mode each play's IP address
+    (IPv4 or IPv6) and country are used to work out the local time zone.
     """
     del file_signature  # used only as Streamlit's cache key, not needed in body
 
@@ -882,8 +926,10 @@ def load_and_process_chunk(_uploaded_file, file_signature, min_seconds=30):
         content = _uploaded_file.getvalue()
         df = pd.read_json(io.BytesIO(content))
         
-        # Convert to datetime and remove timezone info
-        df['ts'] = pd.to_datetime(df['ts']).dt.tz_localize(None)
+        # Convert UTC timestamps to local (naive) time. The original UTC time is
+        # kept in 'ts_utc' and the zone used for each play in 'tz_name'.
+        reader = get_geoip_reader(mmdb_path) if (tz_mode == "auto" and mmdb_path) else None
+        df = localize_streaming_df(df, mode=tz_mode, reader=reader, default_tz=default_tz)
         
         df['date'] = df['ts'].dt.date
         df['date_dt'] = pd.to_datetime(df['date'])
@@ -906,7 +952,8 @@ def load_and_process_chunk(_uploaded_file, file_signature, min_seconds=30):
         return pd.DataFrame()
 
 @st.cache_data(show_spinner=False, ttl=3600)
-def load_data_optimized(_uploaded_files, files_signature, min_seconds=30):
+def load_data_optimized(_uploaded_files, files_signature, min_seconds=30,
+                        tz_mode="utc", default_tz="UTC", mmdb_path=None):
     """Optimized data loading with minimum play time filter.
 
     `_uploaded_files` is prefixed with an underscore so Streamlit doesn't try
@@ -931,7 +978,10 @@ def load_data_optimized(_uploaded_files, files_signature, min_seconds=30):
         df_chunk = load_and_process_chunk(
             uploaded_file,
             (uploaded_file.name, uploaded_file.size),
-            min_seconds
+            min_seconds,
+            tz_mode,
+            default_tz,
+            mmdb_path,
         )
         if not df_chunk.empty:
             all_dfs.append(df_chunk)
@@ -958,8 +1008,45 @@ def load_data_optimized(_uploaded_files, files_signature, min_seconds=30):
         status_text.empty()
         return pd.DataFrame()
 
+def compute_weekday_hour_playtime(df):
+    """Hours of playback in each (weekday, hour-of-day) slot as a 7x24 array.
+
+    Row 0 = Sunday ... row 6 = Saturday; column 0 = midnight ... column 23 = 11 PM.
+    `ts` marks when a play ENDED, so each play covers [ts - ms_played, ts]. A play
+    that straddles an hour boundary (or several, e.g. a podcast) has its time
+    split across the hours it actually occupied.
+    """
+    matrix = np.zeros((7, 24))
+    if df is None or df.empty:
+        return matrix
+
+    end = df['ts'].reset_index(drop=True)
+    ms = df['ms_played'].to_numpy(dtype='int64')
+    start = end - pd.to_timedelta(ms, unit='ms')
+
+    start_floor = start.dt.floor('h')
+    end_floor = end.dt.floor('h')
+    n_buckets = ((end_floor - start_floor) // pd.Timedelta(hours=1)).to_numpy() + 1
+
+    # Expand each play into one row per hour bucket it touches.
+    rep = np.repeat(np.arange(len(end)), n_buckets)
+    offset = np.arange(n_buckets.sum()) - np.repeat(np.cumsum(n_buckets) - n_buckets, n_buckets)
+    bucket_start = start_floor.to_numpy()[rep] + offset.astype('timedelta64[h]')
+    bucket_end = bucket_start + np.timedelta64(1, 'h')
+
+    overlap_start = np.maximum(bucket_start, start.to_numpy()[rep])
+    overlap_end = np.minimum(bucket_end, end.to_numpy()[rep])
+    hours = (overlap_end - overlap_start) / np.timedelta64(1, 'h')
+
+    idx = pd.DatetimeIndex(bucket_start)
+    weekday = (idx.dayofweek + 1) % 7  # pandas: Monday=0 -> shift so Sunday=0
+    np.add.at(matrix, (weekday.to_numpy(), idx.hour.to_numpy()), hours)
+    return matrix
+
+
 @st.cache_data(show_spinner=False)
-def precompute_aggregates(_df, date_range=None, artist_filter=None, min_seconds=30):
+def precompute_aggregates(_df, date_range=None, artist_filter=None, min_seconds=30, data_key=None):
+    del data_key  # only used as part of Streamlit's cache key (since _df isn't hashed)
     """Precompute aggregates for both play count and playtime"""
     filtered_df = _df.copy()
 
@@ -1014,7 +1101,10 @@ def precompute_aggregates(_df, date_range=None, artist_filter=None, min_seconds=
     top_albums_count = filtered_df['master_metadata_album_album_name'].value_counts()
     top_albums_time = filtered_df.groupby('master_metadata_album_album_name')['hours_played'].sum().sort_values(ascending=False)
     
+    weekday_hour_hours = compute_weekday_hour_playtime(filtered_df)
+
     return {
+        'weekday_hour_hours': weekday_hour_hours,
         'daily_listens': daily_listens,
         'monthly_listens': monthly_listens,
         'top_artists_count': top_artists_count,
@@ -1117,10 +1207,59 @@ def main():
         help="Filter out tracks played for less than this many seconds"
     )
 
+    # Time zone settings
+    st.sidebar.header("Time Zone")
+    tz_mode_label = st.sidebar.radio(
+        "Show times in",
+        list(TZ_MODE_LABELS.keys()),
+        help=(
+            "Spotify exports timestamps in UTC. 'Auto' uses each play's IP address "
+            "(IPv4 or IPv6) and country to work out where you were listening, using "
+            "an offline GeoIP database. Nothing is sent to any web service."
+        ),
+    )
+    tz_mode = TZ_MODE_LABELS[tz_mode_label]
+
+    tz_options = sorted(available_timezones())
+    default_tz = "UTC"
+    mmdb_path = None
+
+    if tz_mode in ("auto", "fixed"):
+        default_tz = st.sidebar.selectbox(
+            "Time zone" if tz_mode == "fixed" else "Fallback time zone (e.g. your home zone)",
+            tz_options,
+            index=tz_options.index("UTC") if "UTC" in tz_options else 0,
+            help=(
+                "Used for every play." if tz_mode == "fixed" else
+                "Used when a play's zone can't be determined from its IP address, and "
+                "the country has more than one zone."
+            ),
+        )
+
+    if tz_mode == "auto":
+        mmdb_path = st.sidebar.text_input(
+            "GeoIP database path (.mmdb)",
+            value=DEFAULT_GEOIP_PATH,
+            help=(
+                "Path to a GeoLite2-City.mmdb file (free from MaxMind). Without it, "
+                "Auto mode falls back to the country's time zone when it only has one, "
+                "otherwise to the fallback zone."
+            ),
+        ).strip() or None
+        if get_geoip_reader(mmdb_path) is None:
+            st.sidebar.warning(
+                "GeoIP database not found or `geoip2` not installed — using country "
+                "and fallback zone only."
+            )
+            mmdb_path = None
+
+    tz_settings = (tz_mode, default_tz, mmdb_path)
+
     # Mark data stale if inputs changed
     if (
         st.session_state.last_uploaded_files != current_files_signature
         or st.session_state.last_min_seconds != min_seconds
+        or st.session_state.last_tz_settings != tz_settings
     ):
         st.session_state.data_stale = True
 
@@ -1137,7 +1276,10 @@ def main():
 
         if load_button:
             with st.spinner("Loading and processing your Spotify data..."):
-                df = load_data_optimized(uploaded_files, current_files_signature, min_seconds)
+                df = load_data_optimized(
+                    uploaded_files, current_files_signature, min_seconds,
+                    tz_mode, default_tz, mmdb_path
+                )
 
             if df.empty:
                 st.error("No data could be loaded. Please check your files.")
@@ -1150,6 +1292,8 @@ def main():
             # Persist comparison values
             st.session_state.last_uploaded_files = current_files_signature
             st.session_state.last_min_seconds = min_seconds
+            st.session_state.last_tz_settings = tz_settings
+            st.session_state.data_key = (current_files_signature, min_seconds, tz_settings)
             st.session_state.data_stale = False
 
             st.rerun()
@@ -1192,6 +1336,7 @@ def main():
 
     if (st.session_state.last_uploaded_files != current_files_signature
         or st.session_state.last_min_seconds != min_seconds
+        or st.session_state.last_tz_settings != tz_settings
     ):
         st.session_state.data_stale = True
 
@@ -1251,24 +1396,25 @@ def main():
         df, 
         date_range, 
         selected_artists if selected_artists else None,
-        current_min_seconds)
+        current_min_seconds,
+        st.session_state.get('data_key'))
 
     # ============================================================================
     # CHART DISPLAY SECTION
     # ============================================================================
 
     # Display charts in tabs
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6, tab_heatmap, tab7 = st.tabs([
         "📊 Timeline", "🎤 Top Artists", "🎵 Top Songs",
         "💽 Top Albums", 
         # "👨‍🎤 Artist Timeline",
-        "🎙 Podcasts", "📋 Summary", "🎨 Top Albums - Art"
+        "🎙 Podcasts", "📋 Summary", "🔥 Listening Heatmap", "🎨 Top Albums - Art"
     ])
 
     with tab1:
         st.subheader("Listening Timeline")
         timeline_fig = create_timeline_chart(aggregates, timeline_freq, analysis_type)
-        st.plotly_chart(timeline_fig, use_container_width=True)
+        st.plotly_chart(timeline_fig)
 
         # Update stats based on analysis type
         col1, col2, col3 = st.columns(3)
@@ -1298,7 +1444,7 @@ def main():
 
         # Cumulative overall timeline
         cumulative_fig = create_cumulative_timeline_chart(aggregates, timeline_freq, analysis_type)
-        st.plotly_chart(cumulative_fig, use_container_width=True)
+        st.plotly_chart(cumulative_fig)
 
         # Year-over-Year comparison
         st.subheader("Year-over-Year Cumulative Comparison")
@@ -1314,12 +1460,12 @@ def main():
             analysis_type,
             normalize_yoy
         )
-        st.plotly_chart(yoy_fig, use_container_width=True)
+        st.plotly_chart(yoy_fig)
 
     with tab2:
         st.subheader(f"Top {top_n} Artists")
         artists_fig = create_top_artists_chart(aggregates, top_n, analysis_type)
-        st.plotly_chart(artists_fig, use_container_width=True)
+        st.plotly_chart(artists_fig)
 
         # Cumulative artists chart
         # st.subheader(f"Top {min(top_n, 15)} Artists")
@@ -1330,7 +1476,7 @@ def main():
             timeline_freq,
             analysis_type
         )
-        st.plotly_chart(artist_cumulative_fig, use_container_width=True)
+        st.plotly_chart(artist_cumulative_fig)
 
         # Artist statistics
         col1, col2 = st.columns(2)
@@ -1351,7 +1497,7 @@ def main():
     with tab3:
         st.subheader(f"Top {top_n} Songs")
         songs_fig = create_top_songs_chart(aggregates, top_n, analysis_type)
-        st.plotly_chart(songs_fig, use_container_width=True)
+        st.plotly_chart(songs_fig)
 
         # Cumulative songs chart
         # st.subheader(f"Top {min(top_n, 15)} Songs")
@@ -1362,12 +1508,12 @@ def main():
             timeline_freq,
             analysis_type
         )
-        st.plotly_chart(song_cumulative_fig, use_container_width=True)
+        st.plotly_chart(song_cumulative_fig)
 
     with tab4:
         st.subheader(f"Top {top_n} Albums")
         albums_fig = create_top_albums_chart(aggregates, top_n, analysis_type)
-        st.plotly_chart(albums_fig, use_container_width=True)
+        st.plotly_chart(albums_fig)
 
         # Cumulative albums chart
         # st.subheader(f"Top {min(top_n, 15)} Albums")
@@ -1378,7 +1524,7 @@ def main():
             timeline_freq,
             analysis_type
         )
-        st.plotly_chart(album_cumulative_fig, use_container_width=True)
+        st.plotly_chart(album_cumulative_fig)
 
     # with tab5:
     #     st.subheader(f"Artist Listening Timeline")
@@ -1388,7 +1534,7 @@ def main():
     #         min(top_n, 10),  # Limit to top 10 for clarity
     #         timeline_freq
     #     )
-    #     st.plotly_chart(artist_timeline_fig, use_container_width=True)
+    #     st.plotly_chart(artist_timeline_fig)
 
     with tab5:
         st.subheader("🎙 Podcast Listening")
@@ -1428,7 +1574,7 @@ def main():
                 timeline_freq
             )
             if cum_fig:
-                st.plotly_chart(cum_fig, use_container_width=True)
+                st.plotly_chart(cum_fig)
 
             st.subheader("Top Podcasts")
             top_fig = create_top_podcasts_chart(
@@ -1436,7 +1582,7 @@ def main():
                 top_n=top_n
             )
             if top_fig:
-                st.plotly_chart(top_fig, use_container_width=True)
+                st.plotly_chart(top_fig)
 
             cum_podcast_fig = create_cumulative_podcasts_chart(
                 podcast_data['df'],
@@ -1444,7 +1590,7 @@ def main():
                 timeline_freq=timeline_freq
             )
             if cum_podcast_fig:
-                st.plotly_chart(cum_podcast_fig, use_container_width=True)
+                st.plotly_chart(cum_podcast_fig)
 
     with tab6:
         st.subheader("Data Summary")
@@ -1467,7 +1613,116 @@ def main():
             st.metric("Total Listening Days", f"{aggregates['daily_listens']['date'].nunique():,}")
             st.metric("Most Active Month", f"{aggregates['monthly_listens'].loc[aggregates['monthly_listens']['count'].idxmax(), 'month']}")
             st.metric("Total Unique Songs", f"{aggregates['filtered_df']['master_metadata_track_name'].nunique():,}")
+
+        if 'tz_name' in aggregates['filtered_df'].columns:
+            st.write("**Time zones used for these plays**")
+            tz_counts = (
+                aggregates['filtered_df']['tz_name']
+                .value_counts()
+                .rename_axis("Time zone")
+                .reset_index(name="Plays")
+            )
+            st.dataframe(tz_counts, hide_index=True, width='stretch')
+
+        with st.expander("🔍 Verify the time zone conversion"):
+            fdf = aggregates['filtered_df']
+            if 'tz_source' not in fdf.columns or fdf.empty:
+                st.info("Reload your data to see verification details.")
+            else:
+                st.write("**1. How each play's time zone was decided**")
+                st.caption(
+                    "Most plays should say 'IP address'. Lots of 'fallback zone' means "
+                    "the GeoIP database isn't being used."
+                )
+                src = fdf['tz_source'].value_counts().rename_axis("Method").reset_index(name="Plays")
+                src["Share"] = (src["Plays"] / src["Plays"].sum() * 100).round(1).astype(str) + "%"
+                st.dataframe(src, hide_index=True, width='stretch')
+
+                st.write("**2. Country → time zone**")
+                st.caption("Do these match where you actually were when you listened?")
+                cz = (
+                    fdf.groupby(['conn_country', 'tz_name', 'tz_source']).size()
+                    .reset_index(name="Plays")
+                    .sort_values("Plays", ascending=False)
+                    .rename(columns={'conn_country': 'Country', 'tz_name': 'Time zone', 'tz_source': 'Method'})
+                )
+                st.dataframe(cz, hide_index=True, width='stretch')
+
+                st.write("**3. Sample plays, UTC vs local**")
+                st.caption(
+                    "Ten plays spread across your history. The offset should change with "
+                    "daylight saving time and when you travel."
+                )
+                idx = np.linspace(0, len(fdf) - 1, min(10, len(fdf))).astype(int)
+                sample = fdf.iloc[idx].copy()
+                sample["UTC offset (h)"] = (sample['ts'] - sample['ts_utc']).dt.total_seconds() / 3600
+                st.dataframe(
+                    sample[['master_metadata_track_name', 'ts_utc', 'ts', 'UTC offset (h)', 'tz_name', 'conn_country']]
+                    .rename(columns={
+                        'master_metadata_track_name': 'Track', 'ts_utc': 'UTC time',
+                        'ts': 'Local time', 'tz_name': 'Time zone', 'conn_country': 'Country',
+                    }),
+                    hide_index=True, width='stretch',
+                )
+
+                st.write("**4. When do you listen? UTC vs local hour of day**")
+                st.caption(
+                    "The local-time bars should show your quiet hours overnight (roughly "
+                    "2-6 AM) and activity during your waking day. The UTC bars will be "
+                    "shifted by your offset. If local looks more sensible than UTC, "
+                    "the conversion is working."
+                )
+                hours = pd.DataFrame({
+                    'UTC': fdf['ts_utc'].dt.hour.value_counts().reindex(range(24), fill_value=0),
+                    'Local time': fdf['ts'].dt.hour.value_counts().reindex(range(24), fill_value=0),
+                })
+                hours.index.name = 'Hour'
+                hours_long = hours.reset_index().melt(id_vars='Hour', var_name='Time zone', value_name='Plays')
+                hour_fig = px.bar(
+                    hours_long, x='Hour', y='Plays', color='Time zone', barmode='group',
+                    title='Plays by hour of day',
+                )
+                hour_fig.update_xaxes(dtick=1)
+                hour_fig.update_layout(height=400)
+                st.plotly_chart(hour_fig)
     
+    with tab_heatmap:
+        st.subheader("🔥 When Do You Listen?")
+
+        heat = aggregates['weekday_hour_hours']
+        fdf_heat = aggregates['filtered_df']
+
+        if heat.sum() == 0:
+            st.info("No listening data in the current filter.")
+        else:
+            utc_only = (
+                'tz_source' in fdf_heat.columns
+                and fdf_heat['tz_source'].eq('UTC mode (no conversion)').all()
+            )
+            st.caption(
+                f"Total hours of music played in each day-and-hour slot, using "
+                f"{'UTC' if utc_only else 'local'} time. Plays that cross an hour "
+                "boundary are split between the hours they covered. Respects the "
+                "date range and artist filters in the sidebar."
+            )
+
+            st.plotly_chart(create_weekday_hour_heatmap(heat))
+
+            day_totals = heat.sum(axis=1)
+            hour_totals = heat.sum(axis=0)
+            peak_day, peak_hour = np.unravel_index(heat.argmax(), heat.shape)
+
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("Busiest Slot", f"{WEEKDAY_NAMES[peak_day]}, {HOUR_LABELS[peak_hour]}")
+                st.markdown(f"#### :green[{heat[peak_day, peak_hour]:.1f} hours]")
+            with col2:
+                st.metric("Busiest Day", WEEKDAY_NAMES[day_totals.argmax()])
+                st.markdown(f"#### :green[{day_totals.max():.1f} hours]")
+            with col3:
+                st.metric("Busiest Hour", HOUR_LABELS[hour_totals.argmax()])
+                st.markdown(f"#### :green[{hour_totals.max():.1f} hours]")
+
     with tab7:
         st.subheader("🎨 Top Albums - Cover Gallery")
         
@@ -1610,6 +1865,10 @@ if 'last_min_seconds' not in st.session_state:
     st.session_state.last_min_seconds = None
 if 'last_uploaded_files' not in st.session_state:
     st.session_state.last_uploaded_files = None
+if 'last_tz_settings' not in st.session_state:
+    st.session_state.last_tz_settings = None
+if 'data_key' not in st.session_state:
+    st.session_state.data_key = None
 
 
 if __name__ == "__main__":

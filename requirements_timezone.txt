@@ -1,0 +1,9 @@
+streamlit
+pandas
+numpy
+plotly
+geoip2
+pytz
+tzdata
+# optional only if .mmdb has coordinates but no time-zone field (e.g. DB-IP City Lite)
+# timezonefinder
