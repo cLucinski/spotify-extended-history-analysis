@@ -166,3 +166,5 @@ test.json
 data/*
 .streamlit/secrets.toml
 /output
+*.mmdb
+*.gz
