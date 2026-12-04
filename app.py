@@ -17,6 +17,7 @@ from spotify_api import (
     create_album_covers_zip,
 )
 from timezone_utils import localize_streaming_df, open_geoip_reader
+from chart_utils import format_date_range, show_chart
 
 
 # ============================================================================
@@ -360,26 +361,82 @@ WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday
 HOUR_LABELS = [f"{(h % 12) or 12} {'AM' if h < 12 else 'PM'}" for h in range(24)]
 
 
-def create_weekday_hour_heatmap(matrix):
+def create_weekday_hour_heatmap(matrix, title='Hours played by day and hour', week_start='Sunday'):
     """Heatmap of hours played: rows = Sunday..Saturday, columns = hour of day.
 
     `matrix` is a 7x24 array of hours played (row 0 = Sunday, col 0 = midnight).
+    `week_start` is 'Sunday' (Sunday..Saturday) or 'Monday' (Monday..Sunday).
     """
+    order = list(range(7)) if week_start == 'Sunday' else [1, 2, 3, 4, 5, 6, 0]
+    matrix = np.asarray(matrix)[order]
+    day_names = [WEEKDAY_NAMES[i] for i in order]
+
     fig = px.imshow(
         matrix,
         x=HOUR_LABELS,
-        y=WEEKDAY_NAMES,
+        y=day_names,
         color_continuous_scale='plasma',
         aspect='auto',
         labels={'x': 'Hour of day', 'y': 'Day of week', 'color': 'Hours played'},
     )
     fig.update_xaxes(side='top', tickangle=-45)
     fig.update_traces(
-        hovertemplate='%{y}, %{x}<br>%{z:.1f} hours played<extra></extra>',
+        hovertemplate='%{y}, %{x}<br>%{z:.2f} hours played<extra></extra>',
         xgap=2, ygap=2,
     )
-    fig.update_layout(height=450, coloraxis_colorbar=dict(title='Hours'))
+    fig.update_layout(
+        height=450,
+        margin=dict(t=130),
+        title=dict(text=title, x=0, xanchor='left', y=0.97, yanchor='top'),
+        coloraxis_colorbar=dict(title='Hours'),
+    )
     return fig
+
+
+def _find_extreme(totals, names, pick_max):
+    """Return (label, hours_text) for the highest or lowest value in `totals`.
+
+    If several entries tie (very common for the lowest value when some hours are
+    never listened to), the label says how many tied instead of arbitrarily
+    naming the first one.
+    """
+    totals = np.asarray(totals, dtype=float)
+    target = totals.max() if pick_max else totals.min()
+    tied = np.flatnonzero(np.isclose(totals, target))
+    if len(tied) == 1:
+        return names[tied[0]], f"{target:.2f} hours"
+    return f"{len(tied)} tied", f"{target:.2f} hours each"
+
+
+def find_busiest(totals, names):
+    """(label, hours_text) for the entry with the most listening."""
+    return _find_extreme(totals, names, pick_max=True)
+
+
+def find_quietest(totals, names):
+    """(label, hours_text) for the entry with the least listening."""
+    return _find_extreme(totals, names, pick_max=False)
+
+
+def show_highlight_metrics(heat):
+    """Two rows of three st.metric cards: busiest, then quietest, slot / day / hour.
+
+    `heat` is a 7x24 matrix of hours played (row 0 = Sunday, col 0 = midnight).
+    The hours go in parentheses in each metric's label, e.g.
+    "Busiest Slot (57.6 hours)", so the big value stays short enough to fit.
+    """
+    # Row-major order matches heat.ravel() (day-major, then hour)
+    slot_names = [f"{d}, {h}" for d in WEEKDAY_NAMES for h in HOUR_LABELS]
+    datasets = [
+        ("Slot", heat.ravel(), slot_names),
+        ("Day", heat.sum(axis=1), WEEKDAY_NAMES),
+        ("Hour", heat.sum(axis=0), HOUR_LABELS),
+    ]
+
+    for row_name, finder in (("Busiest", find_busiest), ("Quietest", find_quietest)):
+        for col, (kind, totals, names) in zip(st.columns(3), datasets):
+            value, hours = finder(totals, names)
+            col.metric(f"{row_name} {kind} ({hours})", value)
 
 
 # TODO: Fix hover labels
@@ -1047,7 +1104,8 @@ def compute_weekday_hour_playtime(df):
 @st.cache_data(show_spinner=False)
 def precompute_aggregates(_df, date_range=None, artist_filter=None, min_seconds=30, data_key=None):
     del data_key  # only used as part of Streamlit's cache key (since _df isn't hashed)
-    """Precompute aggregates for both play count and playtime"""
+    # """Precompute aggregates for both play count and playtime"""
+    # ^ Had to # comment this because it was rendering on the site. Idk why
     filtered_df = _df.copy()
 
     # Keep music only for existing analysis
@@ -1178,7 +1236,7 @@ def clear_cache_and_reload():
 # ============================================================================
 
 def main():
-    st.title("🎵 Spotify Extended Streaming History Reader")
+    st.title("Spotify Extended Streaming History Reader")
 
     # File upload section
     st.sidebar.header("1. Upload Your Data")
@@ -1356,6 +1414,10 @@ def main():
         max_value=max_date
     )
 
+    # Written-out date range, appended to every chart title by show_chart()
+    range_start, range_end = date_range if len(date_range) == 2 else (min_date, max_date)
+    st.session_state.date_range_text = format_date_range(range_start, range_end)
+
     all_artists = (
         df.loc[
             (df['content_type'] == 'Music') &
@@ -1414,7 +1476,7 @@ def main():
     with tab1:
         st.subheader("Listening Timeline")
         timeline_fig = create_timeline_chart(aggregates, timeline_freq, analysis_type)
-        st.plotly_chart(timeline_fig)
+        show_chart(timeline_fig)
 
         # Update stats based on analysis type
         col1, col2, col3 = st.columns(3)
@@ -1444,7 +1506,7 @@ def main():
 
         # Cumulative overall timeline
         cumulative_fig = create_cumulative_timeline_chart(aggregates, timeline_freq, analysis_type)
-        st.plotly_chart(cumulative_fig)
+        show_chart(cumulative_fig)
 
         # Year-over-Year comparison
         st.subheader("Year-over-Year Cumulative Comparison")
@@ -1460,12 +1522,12 @@ def main():
             analysis_type,
             normalize_yoy
         )
-        st.plotly_chart(yoy_fig)
+        show_chart(yoy_fig)
 
     with tab2:
         st.subheader(f"Top {top_n} Artists")
         artists_fig = create_top_artists_chart(aggregates, top_n, analysis_type)
-        st.plotly_chart(artists_fig)
+        show_chart(artists_fig)
 
         # Cumulative artists chart
         # st.subheader(f"Top {min(top_n, 15)} Artists")
@@ -1476,7 +1538,7 @@ def main():
             timeline_freq,
             analysis_type
         )
-        st.plotly_chart(artist_cumulative_fig)
+        show_chart(artist_cumulative_fig)
 
         # Artist statistics
         col1, col2 = st.columns(2)
@@ -1497,7 +1559,7 @@ def main():
     with tab3:
         st.subheader(f"Top {top_n} Songs")
         songs_fig = create_top_songs_chart(aggregates, top_n, analysis_type)
-        st.plotly_chart(songs_fig)
+        show_chart(songs_fig)
 
         # Cumulative songs chart
         # st.subheader(f"Top {min(top_n, 15)} Songs")
@@ -1508,12 +1570,12 @@ def main():
             timeline_freq,
             analysis_type
         )
-        st.plotly_chart(song_cumulative_fig)
+        show_chart(song_cumulative_fig)
 
     with tab4:
         st.subheader(f"Top {top_n} Albums")
         albums_fig = create_top_albums_chart(aggregates, top_n, analysis_type)
-        st.plotly_chart(albums_fig)
+        show_chart(albums_fig)
 
         # Cumulative albums chart
         # st.subheader(f"Top {min(top_n, 15)} Albums")
@@ -1524,7 +1586,7 @@ def main():
             timeline_freq,
             analysis_type
         )
-        st.plotly_chart(album_cumulative_fig)
+        show_chart(album_cumulative_fig)
 
     # with tab5:
     #     st.subheader(f"Artist Listening Timeline")
@@ -1534,7 +1596,7 @@ def main():
     #         min(top_n, 10),  # Limit to top 10 for clarity
     #         timeline_freq
     #     )
-    #     st.plotly_chart(artist_timeline_fig)
+    #     show_chart(artist_timeline_fig)
 
     with tab5:
         st.subheader("🎙 Podcast Listening")
@@ -1574,7 +1636,7 @@ def main():
                 timeline_freq
             )
             if cum_fig:
-                st.plotly_chart(cum_fig)
+                show_chart(cum_fig)
 
             st.subheader("Top Podcasts")
             top_fig = create_top_podcasts_chart(
@@ -1582,7 +1644,7 @@ def main():
                 top_n=top_n
             )
             if top_fig:
-                st.plotly_chart(top_fig)
+                show_chart(top_fig)
 
             cum_podcast_fig = create_cumulative_podcasts_chart(
                 podcast_data['df'],
@@ -1590,7 +1652,7 @@ def main():
                 timeline_freq=timeline_freq
             )
             if cum_podcast_fig:
-                st.plotly_chart(cum_podcast_fig)
+                show_chart(cum_podcast_fig)
 
     with tab6:
         st.subheader("Data Summary")
@@ -1684,7 +1746,7 @@ def main():
                 )
                 hour_fig.update_xaxes(dtick=1)
                 hour_fig.update_layout(height=400)
-                st.plotly_chart(hour_fig)
+                show_chart(hour_fig)
     
     with tab_heatmap:
         st.subheader("🔥 When Do You Listen?")
@@ -1706,22 +1768,17 @@ def main():
                 "date range and artist filters in the sidebar."
             )
 
-            st.plotly_chart(create_weekday_hour_heatmap(heat))
+            week_start_label = st.radio(
+                "Week runs",
+                ["Monday – Sunday", "Sunday – Saturday"],
+                horizontal=True,
+                key="heatmap_week_start",
+            )
+            week_start = "Monday" if week_start_label.startswith("Monday") else "Sunday"
 
-            day_totals = heat.sum(axis=1)
-            hour_totals = heat.sum(axis=0)
-            peak_day, peak_hour = np.unravel_index(heat.argmax(), heat.shape)
+            show_chart(create_weekday_hour_heatmap(heat, week_start=week_start))
 
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                st.metric("Busiest Slot", f"{WEEKDAY_NAMES[peak_day]}, {HOUR_LABELS[peak_hour]}")
-                st.markdown(f"#### :green[{heat[peak_day, peak_hour]:.1f} hours]")
-            with col2:
-                st.metric("Busiest Day", WEEKDAY_NAMES[day_totals.argmax()])
-                st.markdown(f"#### :green[{day_totals.max():.1f} hours]")
-            with col3:
-                st.metric("Busiest Hour", HOUR_LABELS[hour_totals.argmax()])
-                st.markdown(f"#### :green[{hour_totals.max():.1f} hours]")
+            show_highlight_metrics(heat)
 
     with tab7:
         st.subheader("🎨 Top Albums - Cover Gallery")
