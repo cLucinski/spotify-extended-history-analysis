@@ -16,7 +16,9 @@ from spotify_api import (
     get_albums_for_cover_search,
     create_album_covers_zip,
 )
-from timezone_utils import localize_streaming_df, open_geoip_reader
+from timezone_utils import (
+    localize_streaming_df, open_geoip_reader, find_geoip_db, download_geoip_db,
+)
 from chart_utils import format_date_range, show_chart
 
 
@@ -956,12 +958,31 @@ TZ_MODE_LABELS = {
     "Fixed time zone": "fixed",
 }
 DEFAULT_GEOIP_PATH = os.environ.get("SPOTIFY_GEOIP_DB", "GeoLite2-City.mmdb")
+# Download the database on first use if it isn't on disk (needed on hosts such as
+# Streamlit Community Cloud). Set SPOTIFY_GEOIP_AUTODOWNLOAD=0 to turn this off.
+GEOIP_AUTO_DOWNLOAD = os.environ.get("SPOTIFY_GEOIP_AUTODOWNLOAD", "1") != "0"
 
 
 @st.cache_resource(show_spinner=False)
+def _open_reader(resolved_path):
+    return open_geoip_reader(resolved_path)
+
+
 def get_geoip_reader(mmdb_path):
-    """Open the GeoIP database once and reuse it. Returns None if unavailable."""
-    return open_geoip_reader(mmdb_path)
+    """Return a GeoIP reader, downloading the database first if it isn't on disk.
+
+    Returns None if the database is unavailable (missing and could not be
+    downloaded, or `geoip2` isn't installed). Not itself cached, so a failed
+    download is retried later (timezone_utils rate-limits retries) instead of
+    the failure being remembered for the life of the app.
+    """
+    if not mmdb_path:
+        return None
+    resolved = find_geoip_db(mmdb_path)
+    if resolved is None and GEOIP_AUTO_DOWNLOAD:
+        with st.spinner("Downloading GeoIP database (first run only, can take a moment)…"):
+            resolved = download_geoip_db(mmdb_path)
+    return _open_reader(resolved) if resolved else None
 
 
 @st.cache_data(show_spinner=False, ttl=3600)
@@ -1103,9 +1124,8 @@ def compute_weekday_hour_playtime(df):
 
 @st.cache_data(show_spinner=False)
 def precompute_aggregates(_df, date_range=None, artist_filter=None, min_seconds=30, data_key=None):
+    """Precompute aggregates for both play count and playtime"""
     del data_key  # only used as part of Streamlit's cache key (since _df isn't hashed)
-    # """Precompute aggregates for both play count and playtime"""
-    # ^ Had to # comment this because it was rendering on the site. Idk why
     filtered_df = _df.copy()
 
     # Keep music only for existing analysis
@@ -1273,7 +1293,9 @@ def main():
         help=(
             "Spotify exports timestamps in UTC. 'Auto' uses each play's IP address "
             "(IPv4 or IPv6) and country to work out where you were listening, using "
-            "an offline GeoIP database. Nothing is sent to any web service."
+            "a GeoIP database stored with the app. IP addresses are only looked up "
+            "inside the app and never sent to any third-party service; the only "
+            "download is the database file itself."
         ),
     )
     tz_mode = TZ_MODE_LABELS[tz_mode_label]
@@ -1299,17 +1321,23 @@ def main():
             "GeoIP database path (.mmdb)",
             value=DEFAULT_GEOIP_PATH,
             help=(
-                "Path to a GeoLite2-City.mmdb file (free from MaxMind). Without it, "
-                "Auto mode falls back to the country's time zone when it only has one, "
-                "otherwise to the fallback zone."
+                "Path to a GeoLite2-City.mmdb file. If it isn't there, the app "
+                "downloads it automatically the first time it's needed. Without a "
+                "database, Auto mode falls back to the country's time zone when it "
+                "only has one, otherwise to the fallback zone."
             ),
         ).strip() or None
         if get_geoip_reader(mmdb_path) is None:
             st.sidebar.warning(
-                "GeoIP database not found or `geoip2` not installed — using country "
-                "and fallback zone only."
+                "GeoIP database not found and could not be downloaded (or `geoip2` "
+                "isn't installed) — using country and fallback zone only."
             )
             mmdb_path = None
+        else:
+            st.sidebar.caption(
+                "This product includes GeoLite2 data created by MaxMind, "
+                "available from https://www.maxmind.com"
+            )
 
     tz_settings = (tz_mode, default_tz, mmdb_path)
 
@@ -1383,7 +1411,7 @@ def main():
         5. **Upload the zip file directly** using the file browser in this page's sidebar on the left.
         7. **Click "Load and Process Data"** to view your listening history. Parameters can be adjusted in the sidebar.
         
-        *This app proccesses data locally on your device and does not save it elsewhere.*
+        *This app processes your uploaded data on the server while you use it and does not store it afterwards or share it with third parties.*
         """)
         return
 

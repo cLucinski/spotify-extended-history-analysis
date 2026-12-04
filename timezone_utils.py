@@ -12,17 +12,29 @@ Lookup order for every row:
 
 Everything runs locally; no IP address is ever sent to a web service.
 
-Optional dependencies:
-    pip install geoip2 pytz timezonefinder
-  - geoip2         : reads MaxMind GeoLite2-City.mmdb (free; needs a MaxMind account)
-  - pytz           : country -> time zone list (falls back to the OS zone.tab file)
-  - timezonefinder : only needed if your .mmdb has coordinates but no time-zone
-                     field (e.g. DB-IP "City Lite"). GeoLite2-City already has it.
+Dependencies:
+    pip install geoip2 pytz
+  - geoip2 : reads the GeoLite2-City.mmdb database (which includes each
+             location's time zone)
+  - pytz   : country -> time zone list (falls back to the OS zone.tab file)
+
+Note: this needs a database with a time-zone field, such as GeoLite2-City. A
+database that only has coordinates (e.g. DB-IP "City Lite") would need an extra
+coordinates-to-time-zone step, which is not included.
 """
 from __future__ import annotations
 
+import gzip
+import http.client
 import ipaddress
 import os
+import shutil
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zlib
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -70,6 +82,78 @@ def zones_for_country(country_code: str | None) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Getting the GeoIP database onto disk (for hosts like Streamlit Community Cloud,
+# where there is no local copy and the disk is wiped when the app restarts)
+# ---------------------------------------------------------------------------
+GEOIP_DOWNLOAD_URL = "https://cdn.jsdelivr.net/npm/geolite2-city/GeoLite2-City.mmdb.gz"
+_MMDB_MARKER = b"\xab\xcd\xefMaxMind.com"   # every .mmdb file has this before its metadata
+_FAILURE_COOLDOWN_SECONDS = 300
+_last_failure: dict[str, float] = {}         # url -> time of last failed download
+_download_lock = threading.Lock()            # app sessions run as threads in one process
+
+
+def _candidate_paths(path: str) -> list[str]:
+    """The requested path first, then the OS temp dir (always writable)."""
+    return [path, os.path.join(tempfile.gettempdir(), os.path.basename(path))]
+
+
+def find_geoip_db(path: str | None) -> str | None:
+    """Return the path of an existing database file, or None."""
+    if not path:
+        return None
+    return next((p for p in _candidate_paths(path) if os.path.isfile(p)), None)
+
+
+def download_geoip_db(path: str, url: str = GEOIP_DOWNLOAD_URL, timeout: int = 120) -> str | None:
+    """
+    Download and unpack the gzipped database, streaming (never holds it all in
+    memory). Writes to a temporary file first, validates it, then renames it, so
+    a failed or partial download never leaves a broken file behind. After a
+    failure it won't retry for a few minutes, so reruns don't hang the app.
+    Returns the saved path, or None if it couldn't be downloaded.
+    """
+    with _download_lock:   # simultaneous visitors on a cold start: first downloads, the rest reuse it
+        existing = find_geoip_db(path)
+        if existing:
+            return existing
+
+        last = _last_failure.get(url)
+        if last is not None and time.monotonic() - last < _FAILURE_COOLDOWN_SECONDS:
+            return None
+
+        for target in _candidate_paths(path):
+            tmp = target + ".part"
+            try:
+                with urllib.request.urlopen(url, timeout=timeout) as resp, \
+                        gzip.GzipFile(fileobj=resp) as unzipped, open(tmp, "wb") as out:
+                    shutil.copyfileobj(unzipped, out)
+
+                with open(tmp, "rb") as fh:       # sanity check: is it really an .mmdb?
+                    fh.seek(0, os.SEEK_END)
+                    fh.seek(max(0, fh.tell() - 131072))
+                    if _MMDB_MARKER not in fh.read():
+                        raise ValueError("downloaded file is not a MaxMind database")
+
+                os.replace(tmp, target)
+                _last_failure.pop(url, None)
+                return target
+            except (OSError, EOFError, ValueError, zlib.error, http.client.HTTPException):
+                # network, gzip, disk and validation errors
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+        _last_failure[url] = time.monotonic()
+        return None
+
+
+def ensure_geoip_db(path: str | None, url: str = GEOIP_DOWNLOAD_URL) -> str | None:
+    """Existing file if there is one, otherwise download it. None if both fail."""
+    return find_geoip_db(path) or (download_geoip_db(path, url) if path else None)
+
+
+# ---------------------------------------------------------------------------
 # IP -> time zone
 # ---------------------------------------------------------------------------
 def open_geoip_reader(mmdb_path: str | None):
@@ -96,18 +180,12 @@ def _valid_public_ip(raw) -> str | None:
     return str(ip)  # canonical form (compresses IPv6, so equal addresses dedupe)
 
 
-def _lookup_ip_zone(reader, ip: str, tz_finder=None) -> str | None:
+def _lookup_ip_zone(reader, ip: str) -> str | None:
     try:
         rec = reader.city(ip)
     except Exception:  # AddressNotFoundError, corrupt DB, etc.
         return None
-
-    tz = getattr(rec.location, "time_zone", None)
-    if not tz and tz_finder is not None:
-        lat, lng = rec.location.latitude, rec.location.longitude
-        if lat is not None and lng is not None:
-            tz = tz_finder.timezone_at(lat=lat, lng=lng)
-    return _validate_zone(tz)
+    return _validate_zone(getattr(rec.location, "time_zone", None))
 
 
 def _validate_zone(name: str | None) -> str | None:
@@ -142,15 +220,9 @@ def resolve_row_timezones(
     # 1) IP lookup, done once per *unique* address (IPs repeat heavily).
     ip_col = next((c for c in IP_COLUMN_CANDIDATES if c in df.columns), None)
     if ip_col is not None and reader is not None:
-        try:
-            from timezonefinder import TimezoneFinder
-            tz_finder = TimezoneFinder()
-        except ImportError:
-            tz_finder = None
-
         clean_ips = df[ip_col].map(_valid_public_ip)
         ip_to_zone = {
-            ip: _lookup_ip_zone(reader, ip, tz_finder) for ip in clean_ips.dropna().unique()
+            ip: _lookup_ip_zone(reader, ip) for ip in clean_ips.dropna().unique()
         }
         zone = clean_ips.map(ip_to_zone)
         source[zone.notna()] = "IP address"
