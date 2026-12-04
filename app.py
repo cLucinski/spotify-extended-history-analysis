@@ -1399,9 +1399,9 @@ def main():
     # Check if data is loaded
     if not st.session_state.get('data_loaded', False):
         st.info("""
-        ## 📁 How to use this app:
+        ## How to use this app:
         1. **Export your Spotify data** from [Spotify's Privacy Settings](https://www.spotify.com/us/account/privacy/) by 
-                scrolling near the bottom of the page and checking the box under "Extended streaming history". 
+                scrolling near the bottom of the page and checking the "**✅ Extended streaming history**" box. 
             - You may also uncheck "Account data" if it is checked. This information is not needed.
             - Click "Request data" at the bottom.
         2. **Confirm your request** in an email sent to you by Spotify.
@@ -1409,7 +1409,8 @@ def main():
             - This can take anywhere between a few hours and a few days.
         4. **Download the zip** Spotify emails you ("my_spotify_data.zip").
         5. **Upload the zip file directly** using the file browser in this page's sidebar on the left.
-        7. **Click "Load and Process Data"** to view your listening history. Parameters can be adjusted in the sidebar.
+        6. **Select your time zone preference** and set a fallback time zone, if appropriate.  
+        7. **Click "Load and Process Data"** to view your listening history. Additional parameters will appear and can be adjusted in the sidebar.
         
         *This app processes your uploaded data on the server while you use it and does not store it afterwards or share it with third parties.*
         """)
