@@ -2,7 +2,9 @@
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import numpy as np
+from scipy.stats import gaussian_kde
 import io
 import gc
 import os
@@ -17,10 +19,12 @@ from spotify_api import (
     create_album_covers_zip,
 )
 from timezone_utils import (
-    localize_streaming_df, open_geoip_reader, find_geoip_db, download_geoip_db,
+    localize_streaming_df,
+    open_geoip_reader,
+    find_geoip_db,
+    download_geoip_db,
 )
 from chart_utils import format_date_range, show_chart
-
 
 # ============================================================================
 # UNZIP FILE FUNCTIONS
@@ -439,6 +443,192 @@ def show_highlight_metrics(heat):
         for col, (kind, totals, names) in zip(st.columns(3), datasets):
             value, hours = finder(totals, names)
             col.metric(f"{row_name} {kind} ({hours})", value)
+
+
+def _add_average_line(fig, avg_value, label):
+    """Add a dashed horizontal reference line at `avg_value` with a label."""
+    fig.add_hline(
+        y=avg_value,
+        line_dash='dash',
+        line_color='firebrick',
+        line_width=2,
+        annotation_text=f"{label}: {avg_value:.2f} h",
+        annotation_position='top right',
+        annotation_font=dict(color='firebrick', size=12),
+    )
+    return fig
+
+
+def create_hour_of_day_chart(heat, title='Total hours played by hour of day'):
+    """Bar chart of hours played summed across all weekdays for each hour."""
+    totals = np.asarray(heat, dtype=float).sum(axis=0)  # sum over days -> 24 values
+
+    df = pd.DataFrame({
+        'hour_label': HOUR_LABELS,
+        'hours': totals,
+    })
+
+    fig = px.bar(
+        df,
+        x='hour_label',
+        y='hours',
+        title=title,
+        labels={'hour_label': 'Hour of day', 'hours': 'Hours played'},
+    )
+    fig.update_xaxes(tickangle=-45)
+    fig.update_traces(
+        hovertemplate='%{x}<br>%{y:.2f} hours played<extra></extra>',
+    )
+    fig.update_layout(
+        height=400,
+        showlegend=False,
+        xaxis=dict(showgrid=False),
+        yaxis=dict(showgrid=True, gridwidth=1, gridcolor='lightgray'),
+        margin=dict(t=90),  # room for the annotation
+    )
+
+    # Average across the 24 hour slots (per hour-of-day slot)
+    avg = totals.mean()
+    _add_average_line(fig, avg, 'Avg per hour slot')
+    return fig
+
+
+def create_day_of_week_chart(heat, title='Total hours played by day of week',
+                             week_start='Sunday'):
+    """Bar chart of hours played summed across all hours for each weekday."""
+    order = list(range(7)) if week_start == 'Sunday' else [1, 2, 3, 4, 5, 6, 0]
+    matrix = np.asarray(heat, dtype=float)[order]
+    totals = matrix.sum(axis=1)  # sum over hours -> 7 values
+    day_names = [WEEKDAY_NAMES[i] for i in order]
+
+    df = pd.DataFrame({
+        'day': day_names,
+        'hours': totals,
+    })
+
+    fig = px.bar(
+        df,
+        x='day',
+        y='hours',
+        title=title,
+        labels={'day': 'Day of week', 'hours': 'Hours played'},
+    )
+    fig.update_traces(
+        hovertemplate='%{x}<br>%{y:.2f} hours played<extra></extra>',
+    )
+    fig.update_layout(
+        height=400,
+        showlegend=False,
+        xaxis=dict(showgrid=False),
+        yaxis=dict(showgrid=True, gridwidth=1, gridcolor='lightgray'),
+        margin=dict(t=90),
+    )
+
+    # Average across the 7 day slots (per day-of-week slot)
+    avg = totals.mean()
+    _add_average_line(fig, avg, 'Avg per day')
+    return fig
+
+
+def _hour_bucket_pairs(df):
+    """Expand each play into (hour_of_day, hours_played) for every hour it covers.
+
+    Same splitting logic as compute_weekday_hour_playtime: a play that straddles
+    an hour boundary contributes the fraction of an hour it actually spent in
+    each hour. Returns two arrays ready for a weighted KDE.
+    """
+    if df is None or df.empty:
+        return np.array([]), np.array([])
+
+    end = df['ts'].reset_index(drop=True)
+    ms = df['ms_played'].to_numpy(dtype='int64')
+    start = end - pd.to_timedelta(ms, unit='ms')
+
+    start_floor = start.dt.floor('h')
+    end_floor = end.dt.floor('h')
+    n_buckets = ((end_floor - start_floor) // pd.Timedelta(hours=1)).to_numpy() + 1
+
+    rep = np.repeat(np.arange(len(end)), n_buckets)
+    offset = np.arange(n_buckets.sum()) - np.repeat(np.cumsum(n_buckets) - n_buckets, n_buckets)
+    bucket_start = start_floor.to_numpy()[rep] + offset.astype('timedelta64[h]')
+    bucket_end = bucket_start + np.timedelta64(1, 'h')
+
+    overlap_start = np.maximum(bucket_start, start.to_numpy()[rep])
+    overlap_end = np.minimum(bucket_end, end.to_numpy()[rep])
+    hours = (overlap_end - overlap_start) / np.timedelta64(1, 'h')
+
+    hour_of_day = pd.DatetimeIndex(bucket_start).hour.to_numpy()
+    return hour_of_day, hours
+
+
+def create_hour_kde_chart(df, title='Distribution of Listening Across Hours of Day',
+                          bw_adjust=1.0, fill=True):
+    """KDE of hours played by hour of day, weighted by time spent in each hour.
+
+    Unlike a play-count histogram, each play contributes its duration (in hours)
+    to every hour bucket it overlaps, so a 3-hour podcast adds weight across three
+    hours rather than counting once. The KDE is wrapped periodically so the curve
+    doesn't falsely dip at 0h and 23h.
+    """
+    hours_arr, weights = _hour_bucket_pairs(df)
+
+    fig = go.Figure()
+
+    if len(hours_arr) == 0 or weights.sum() <= 0:
+        fig.update_layout(
+            title=title, height=400,
+            xaxis=dict(title='Hour of day', tickvals=list(range(0, 24, 2)),
+                       ticktext=[HOUR_LABELS[h] for h in range(0, 24, 2)]),
+            yaxis=dict(title='Hours played (density)'),
+        )
+        return fig
+
+    # Periodic wrap: duplicate samples at -24 and +24 so the KDE is smooth across
+    # midnight, then evaluate only on [0, 24).
+    xs = np.linspace(0, 24, 400)
+    wrapped_x = np.concatenate([hours_arr - 24, hours_arr, hours_arr + 24])
+    wrapped_w = np.concatenate([weights, weights, weights])
+
+    try:
+        kde = gaussian_kde(wrapped_x, weights=wrapped_w,
+                           bw_method='scott')
+        # bw_method='scott' scaled by bw_adjust for smoothing control
+        kde.set_bandwidth(kde.factor * bw_adjust)
+        density = kde(xs)
+    except Exception:
+        # Degenerate case: all weight in one hour (zero variance) -> spike
+        density = np.zeros_like(xs)
+        density[np.argmin(np.abs(xs - hours_arr[0]))] = 1.0
+
+    # Raw KDE: density integrates to 1 over the 24h window.
+    y = density
+
+    fig.add_trace(go.Scatter(
+        x=xs, y=y, mode='lines',
+        line=dict(color='#2e7d32', width=2.5),
+        fill='tozeroy' if fill else None,
+        fillcolor='rgba(46, 125, 50, 0.25)' if fill else None,
+        name='Probability density',
+        hovertemplate='%{x:.1f}h<br>%{y:.4f} per hour<extra></extra>',
+    ))
+
+    # Tick labels every 2 hours, using the same AM/PM labels as the heatmap
+    tick_hours = list(range(0, 24, 2))
+    fig.update_xaxes(
+        tickvals=tick_hours,
+        ticktext=[HOUR_LABELS[h] for h in tick_hours],
+        title='Hour of day',
+        range=[0, 24],
+    )
+    fig.update_yaxes(title='Probability per hour')
+    fig.update_layout(
+        height=400,
+        showlegend=False,
+        title=title,
+        margin=dict(t=90),
+        hovermode='x unified',
+    )
+    return fig
 
 
 # TODO: Fix hover labels
@@ -1808,6 +1998,17 @@ def main():
             show_chart(create_weekday_hour_heatmap(heat, week_start=week_start))
 
             show_highlight_metrics(heat)
+
+            # Hour-of-day and day-of-week totals beneath the heatmap
+            st.subheader("Totals by hour and by day")
+            col1, col2 = st.columns(2)
+            with col1:
+                show_chart(create_hour_of_day_chart(heat), use_container_width=True)
+            with col2:
+                show_chart(create_day_of_week_chart(heat, week_start=week_start), use_container_width=True)
+
+            st.subheader("Listening distribution across the day")
+            show_chart(create_hour_kde_chart(fdf_heat))
 
     with tab7:
         st.subheader("🎨 Top Albums - Cover Gallery")
