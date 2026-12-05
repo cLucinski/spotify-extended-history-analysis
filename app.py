@@ -450,16 +450,16 @@ def _add_average_line(fig, avg_value, label):
     fig.add_hline(
         y=avg_value,
         line_dash='dash',
-        line_color='firebrick',
+        line_color='green',
         line_width=2,
         annotation_text=f"{label}: {avg_value:.2f} h",
-        annotation_position='top right',
-        annotation_font=dict(color='firebrick', size=12),
+        annotation_position='top left',
+        annotation_font=dict(color='green', size=14),
     )
     return fig
 
 
-def create_hour_of_day_chart(heat, title='Total hours played by hour of day'):
+def create_hour_of_day_chart(heat, title='Total hours played by hour of day', show_avg=True):
     """Bar chart of hours played summed across all weekdays for each hour."""
     totals = np.asarray(heat, dtype=float).sum(axis=0)  # sum over days -> 24 values
 
@@ -487,14 +487,16 @@ def create_hour_of_day_chart(heat, title='Total hours played by hour of day'):
         margin=dict(t=90),  # room for the annotation
     )
 
-    # Average across the 24 hour slots (per hour-of-day slot)
-    avg = totals.mean()
-    _add_average_line(fig, avg, 'Avg per hour slot')
+    if show_avg:
+        # Average across the 24 hour slots (per hour-of-day slot)
+        avg = totals.mean()
+        _add_average_line(fig, avg, 'Avg per hour slot')
+        
     return fig
 
 
 def create_day_of_week_chart(heat, title='Total hours played by day of week',
-                             week_start='Sunday'):
+                             week_start='Sunday', show_avg=True):
     """Bar chart of hours played summed across all hours for each weekday."""
     order = list(range(7)) if week_start == 'Sunday' else [1, 2, 3, 4, 5, 6, 0]
     matrix = np.asarray(heat, dtype=float)[order]
@@ -524,9 +526,11 @@ def create_day_of_week_chart(heat, title='Total hours played by day of week',
         margin=dict(t=90),
     )
 
-    # Average across the 7 day slots (per day-of-week slot)
-    avg = totals.mean()
-    _add_average_line(fig, avg, 'Avg per day')
+    if show_avg:
+        # Average across the 7 day slots (per day-of-week slot)
+        avg = totals.mean()
+        _add_average_line(fig, avg, 'Avg per day')
+        
     return fig
 
 
@@ -564,10 +568,7 @@ def _hour_bucket_pairs(df):
 def create_hour_kde_chart(df, title='Distribution of Listening Across Hours of Day',
                           bw_adjust=1.0, fill=True):
     """KDE of hours played by hour of day, weighted by time spent in each hour.
-
-    Unlike a play-count histogram, each play contributes its duration (in hours)
-    to every hour bucket it overlaps, so a 3-hour podcast adds weight across three
-    hours rather than counting once. The KDE is wrapped periodically so the curve
+    The KDE is wrapped periodically so the curve
     doesn't falsely dip at 0h and 23h.
     """
     hours_arr, weights = _hour_bucket_pairs(df)
@@ -579,7 +580,7 @@ def create_hour_kde_chart(df, title='Distribution of Listening Across Hours of D
             title=title, height=400,
             xaxis=dict(title='Hour of day', tickvals=list(range(0, 24, 2)),
                        ticktext=[HOUR_LABELS[h] for h in range(0, 24, 2)]),
-            yaxis=dict(title='Hours played (density)'),
+            yaxis=dict(title='Probability per hour'),
         )
         return fig
 
@@ -1999,15 +2000,37 @@ def main():
 
             show_highlight_metrics(heat)
 
-            # Hour-of-day and day-of-week totals beneath the heatmap
+            # Hour-of-day and day-of-week totals
             st.subheader("Totals by hour and by day")
+            
+            # Toggle for the average line
+            show_avg_lines = st.toggle(
+                "Show average line", 
+                value=False,
+                help="Overlay a dashed red line showing the average hours played per hour/day slot."
+            )
+            
             col1, col2 = st.columns(2)
             with col1:
-                show_chart(create_hour_of_day_chart(heat), use_container_width=True)
+                show_chart(
+                    create_hour_of_day_chart(heat, show_avg=show_avg_lines), 
+                    use_container_width=True
+                )
             with col2:
-                show_chart(create_day_of_week_chart(heat, week_start=week_start), use_container_width=True)
+                show_chart(
+                    create_day_of_week_chart(heat, week_start=week_start, show_avg=show_avg_lines), 
+                    use_container_width=True
+                )
 
             st.subheader("Listening distribution across the day")
+            st.markdown(
+                "KDE (kernel density estimate)",
+                help="KDE (kernel density estimate)  \n"
+                    "**How to read this:** a smoothed curve of *when* your listening time happens.  \n"
+                    "The y-axis is **probability density per hour**; the area under the curve sums to 1 "
+                    "(100% of listening time), so a taller point means listening time concentrates there. "
+                    "The curve wraps across midnight, so quiet overnight hours appear as a genuine dip, not an edge artifact."
+            )
             show_chart(create_hour_kde_chart(fdf_heat))
 
     with tab7:
