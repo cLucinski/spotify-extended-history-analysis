@@ -399,6 +399,46 @@ def create_weekday_hour_heatmap(matrix, title='Hours played by day and hour', we
     return fig
 
 
+def create_3d_weekday_hour_heatmap(matrix, title='3D Hours played by day and hour', week_start='Sunday'):
+    """3D surface plot of hours played: x = hour of day, y = day of week, z = hours.
+
+    `matrix` is a 7x24 array of hours played (row 0 = Sunday, col 0 = midnight).
+    `week_start` is 'Sunday' (Sunday..Saturday) or 'Monday' (Monday..Sunday).
+    """
+    order = list(range(7)) if week_start == 'Sunday' else [1, 2, 3, 4, 5, 6, 0]
+    matrix = np.asarray(matrix, dtype=float)[order]
+    day_names = [WEEKDAY_NAMES[i] for i in order]
+
+    fig = go.Figure(data=[
+        go.Surface(
+            z=matrix,
+            x=HOUR_LABELS,
+            y=day_names,
+            colorscale='plasma',
+            colorbar=dict(title='Hours'),
+            hovertemplate=(
+                '%{y}, %{x}<br>'
+                '%{z:.2f} hours played<extra></extra>'
+            ),
+        )
+    ])
+
+    fig.update_layout(
+        title=dict(text=title, x=0, xanchor='left'),
+        height=650,
+        margin=dict(t=80, l=0, r=0, b=0),
+        scene=dict(
+            xaxis=dict(title='Hour of day', tickangle=-45),
+            yaxis=dict(title='Day of week', autorange='reversed'),
+            zaxis=dict(title='Hours played'),
+            camera=dict(
+                eye=dict(x=1.6, y=-1.6, z=1.0)  # angled view so peaks are visible
+            ),
+        ),
+    )
+    return fig
+
+
 def _find_extreme(totals, names, pick_max):
     """Return (label, hours_text) for the highest or lowest value in `totals`.
 
@@ -1999,6 +2039,14 @@ def main():
             show_chart(create_weekday_hour_heatmap(heat, week_start=week_start))
 
             show_highlight_metrics(heat)
+
+            with st.expander("View as 3D surface"):
+                st.caption(
+                    "Peaks are your busiest day-and-hour slots; valleys are quiet ones. "
+                    "Drag to rotate, scroll to zoom. The 2D heatmap above is easier to read "
+                    "exact values from. This is mainly for shape/impact."
+                )
+                show_chart(create_3d_weekday_hour_heatmap(heat, week_start=week_start))
 
             # Hour-of-day and day-of-week totals
             st.subheader("Totals by hour and by day")
