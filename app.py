@@ -8,6 +8,7 @@ from scipy.stats import gaussian_kde
 import io
 import gc
 import os
+import uuid
 import zipfile
 from zoneinfo import available_timezones
 from spotify_api import (
@@ -1227,9 +1228,10 @@ def get_geoip_reader(mmdb_path):
     return _open_reader(resolved) if resolved else None
 
 
-@st.cache_data(show_spinner=False, ttl=3600)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=30)
 def load_and_process_chunk(_uploaded_file, file_signature, min_seconds=30,
-                           tz_mode="utc", default_tz="UTC", mmdb_path=None):
+                           tz_mode="utc", default_tz="UTC", mmdb_path=None,
+                           session_id=None):
     """Load and process a single file chunk.
 
     `_uploaded_file` is prefixed with an underscore so Streamlit doesn't try
@@ -1239,7 +1241,11 @@ def load_and_process_chunk(_uploaded_file, file_signature, min_seconds=30,
 
     `tz_mode` is "utc", "fixed" or "auto". In "auto" mode each play's IP address
     (IPv4 or IPv6) and country are used to work out the local time zone.
+
+    `session_id` is only part of the cache key: it keeps each visitor's cached
+    data separate (the cache is shared by everyone using the app).
     """
+    del session_id
     del file_signature  # used only as Streamlit's cache key, not needed in body
 
     try:
@@ -1271,9 +1277,10 @@ def load_and_process_chunk(_uploaded_file, file_signature, min_seconds=30,
         st.error(f"Error processing {_uploaded_file.name}: {str(e)}")
         return pd.DataFrame()
 
-@st.cache_data(show_spinner=False, ttl=3600)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=5)
 def load_data_optimized(_uploaded_files, files_signature, min_seconds=30,
-                        tz_mode="utc", default_tz="UTC", mmdb_path=None):
+                        tz_mode="utc", default_tz="UTC", mmdb_path=None,
+                        session_id=None):
     """Optimized data loading with minimum play time filter.
 
     `_uploaded_files` is prefixed with an underscore so Streamlit doesn't try
@@ -1302,6 +1309,7 @@ def load_data_optimized(_uploaded_files, files_signature, min_seconds=30,
             tz_mode,
             default_tz,
             mmdb_path,
+            session_id,
         )
         if not df_chunk.empty:
             all_dfs.append(df_chunk)
@@ -1364,7 +1372,7 @@ def compute_weekday_hour_playtime(df):
     return matrix
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=10)
 def precompute_aggregates(_df, date_range=None, artist_filter=None, min_seconds=30, data_key=None):
     """Precompute aggregates for both play count and playtime"""
     del data_key  # only used as part of Streamlit's cache key (since _df isn't hashed)
@@ -1436,7 +1444,7 @@ def precompute_aggregates(_df, date_range=None, artist_filter=None, min_seconds=
         'filtered_df': filtered_df
     }
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=5)
 def compute_podcast_aggregates(df, date_range=None, min_seconds=30):
     """Aggregate podcast listening data"""
 
@@ -1606,7 +1614,7 @@ def main():
             with st.spinner("Loading and processing your Spotify data..."):
                 df = load_data_optimized(
                     uploaded_files, current_files_signature, min_seconds,
-                    tz_mode, default_tz, mmdb_path
+                    tz_mode, default_tz, mmdb_path, st.session_state.session_id
                 )
 
             if df.empty:
@@ -1621,7 +1629,9 @@ def main():
             st.session_state.last_uploaded_files = current_files_signature
             st.session_state.last_min_seconds = min_seconds
             st.session_state.last_tz_settings = tz_settings
-            st.session_state.data_key = (current_files_signature, min_seconds, tz_settings)
+            st.session_state.data_key = (
+                st.session_state.session_id, current_files_signature, min_seconds, tz_settings
+            )
             st.session_state.data_stale = False
 
             st.rerun()
@@ -1654,7 +1664,7 @@ def main():
         6. **Select your time zone preference** and set a fallback time zone, if appropriate.  
         7. **Click "Load and Process Data"** to view your listening history. Additional parameters will appear and can be adjusted in the sidebar.
         
-        *This app processes your uploaded data on the server while you use it and does not store it afterwards or share it with third parties.*
+        *Your uploaded data is processed in the server's memory while you use the app. It is kept only temporarily, isn't saved to disk, and isn't shared with other visitors. The optional album cover gallery looks up album and artist names using Spotify's API.*
         """)
         return
 
@@ -1731,6 +1741,15 @@ def main():
         selected_artists if selected_artists else None,
         current_min_seconds,
         st.session_state.get('data_key'))
+
+    # Nothing matches the current filters (e.g. a date range with no listens):
+    # stop here with a message instead of letting the charts below fail on empty data.
+    if aggregates['filtered_df'].empty:
+        st.warning(
+            "No music plays match the current filters. Try widening the date range, "
+            "clearing the artist filter, or lowering the minimum seconds."
+        )
+        st.stop()
 
     # ============================================================================
     # CHART DISPLAY SECTION
@@ -2217,7 +2236,7 @@ def main():
                             st.download_button(
                                 label="📦 Download Album Images ZIP",
                                 data=st.session_state.zip_data,
-                                file_name=f"top_{found_covers}_spotify_albums_({date_range[0]}_\u2013_{date_range[1]}).zip",
+                                file_name=f"top_{found_covers}_spotify_albums_({range_start}_\u2013_{range_end}).zip",
                                 mime="application/zip",
                                 type="primary",
                                 key="download_zip"
@@ -2239,6 +2258,10 @@ if 'last_tz_settings' not in st.session_state:
     st.session_state.last_tz_settings = None
 if 'data_key' not in st.session_state:
     st.session_state.data_key = None
+if 'session_id' not in st.session_state:
+    # Random per-visitor id. Mixed into every cache key so one visitor's cached
+    # data can never be served to another (st.cache_data is shared server-wide).
+    st.session_state.session_id = uuid.uuid4().hex
 
 
 if __name__ == "__main__":
