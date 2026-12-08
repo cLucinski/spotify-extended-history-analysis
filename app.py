@@ -1505,6 +1505,65 @@ def clear_cache_and_reload():
 # MAIN APPLICATION
 # ============================================================================
 
+def render_podcast_section(df, date_range, min_seconds, timeline_freq, top_n):
+    """Podcast tab content.
+
+    Independent of the music filters (artist filter, music-only aggregates), so it
+    can also be shown when no music matches the current filters.
+    """
+    st.subheader("🎙 Podcast Listening")
+
+    podcast_data = compute_podcast_aggregates(df, date_range, min_seconds)
+
+    if not podcast_data or podcast_data['df'].empty:
+        st.info("No podcast listening data found.")
+        return
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        st.metric(
+            "Total Podcast Plays",
+            f"{len(podcast_data['df']):,}"
+        )
+
+    with col2:
+        st.metric(
+            "Total Listening Time",
+            f"{podcast_data['df']['hours_played'].sum():.2f} hrs"
+        )
+
+    with col3:
+        st.metric(
+            "Unique Podcasts",
+            f"{podcast_data['df']['episode_show_name'].nunique():,}"
+        )
+
+    st.subheader("Cumulative Podcast Listening")
+    cum_fig = create_cumulative_total_podcasts_chart(
+        podcast_data['df'],
+        timeline_freq
+    )
+    if cum_fig:
+        show_chart(cum_fig)
+
+    st.subheader("Top Podcasts")
+    top_fig = create_top_podcasts_chart(
+        podcast_data['top_shows'],
+        top_n=top_n
+    )
+    if top_fig:
+        show_chart(top_fig)
+
+    cum_podcast_fig = create_cumulative_podcasts_chart(
+        podcast_data['df'],
+        top_n=top_n,
+        timeline_freq=timeline_freq
+    )
+    if cum_podcast_fig:
+        show_chart(cum_podcast_fig)
+
+
 def main():
     st.title("Spotify Extended Streaming History Reader")
 
@@ -1747,8 +1806,10 @@ def main():
     if aggregates['filtered_df'].empty:
         st.warning(
             "No music plays match the current filters. Try widening the date range, "
-            "clearing the artist filter, or lowering the minimum seconds."
+            "clearing the artist filter, or lowering the minimum seconds. "
+            "Podcast listening for the same date range is shown below."
         )
+        render_podcast_section(df, date_range, current_min_seconds, timeline_freq, top_n)
         st.stop()
 
     # ============================================================================
@@ -1889,60 +1950,7 @@ def main():
     #     show_chart(artist_timeline_fig)
 
     with tab5:
-        st.subheader("🎙 Podcast Listening")
-
-        podcast_data = compute_podcast_aggregates(
-            st.session_state.df,
-            date_range,
-            current_min_seconds
-        )
-
-        if not podcast_data:
-            st.info("No podcast listening data found.")
-        else:
-            col1, col2, col3 = st.columns(3)
-
-            with col1:
-                st.metric(
-                    "Total Podcast Plays",
-                    f"{len(podcast_data['df']):,}"
-                )
-
-            with col2:
-                st.metric(
-                    "Total Listening Time",
-                    f"{podcast_data['df']['hours_played'].sum():.2f} hrs"
-                )
-
-            with col3:
-                st.metric(
-                    "Unique Podcasts",
-                    f"{podcast_data['df']['episode_show_name'].nunique():,}"
-                )
-
-            st.subheader("Cumulative Podcast Listening")
-            cum_fig = create_cumulative_total_podcasts_chart(
-                podcast_data['df'],
-                timeline_freq
-            )
-            if cum_fig:
-                show_chart(cum_fig)
-
-            st.subheader("Top Podcasts")
-            top_fig = create_top_podcasts_chart(
-                podcast_data['top_shows'],
-                top_n=top_n
-            )
-            if top_fig:
-                show_chart(top_fig)
-
-            cum_podcast_fig = create_cumulative_podcasts_chart(
-                podcast_data['df'],
-                top_n=top_n,
-                timeline_freq=timeline_freq
-            )
-            if cum_podcast_fig:
-                show_chart(cum_podcast_fig)
+        render_podcast_section(df, date_range, current_min_seconds, timeline_freq, top_n)
 
     with tab6:
         st.subheader("Data Summary")
