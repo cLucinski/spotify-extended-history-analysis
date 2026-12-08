@@ -436,13 +436,14 @@ def create_3d_weekday_hour_heatmap(matrix, title='3D Hours played by day and hou
     fig.update_layout(
         title=dict(text=title, x=0, xanchor='left'),
         height=650,
-        margin=dict(t=80, l=0, r=0, b=0),
+        margin=dict(t=0, l=0, r=0, b=0),
         scene=dict(
             xaxis=dict(title='Hour of day', tickangle=-45),
             yaxis=dict(title='Day of week', autorange='reversed'),
             zaxis=dict(title='Hours played'),
             camera=dict(
-                eye=dict(x=1.6, y=-1.6, z=1.0)  # angled view so peaks are visible
+                eye=dict(x=1.2, y=-1.6, z=1.0),  # angled view so peaks are visible
+                center=dict(x=0, y=0, z=-0.25)
             ),
         ),
     )
