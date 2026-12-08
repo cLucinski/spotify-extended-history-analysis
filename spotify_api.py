@@ -5,7 +5,7 @@ import time
 import pandas as pd
 from typing import List, Dict, Optional, Tuple
 import streamlit as st
-from tenacity import retry, stop_after_attempt, wait_exponential
+from spotipy.exceptions import SpotifyException
 import requests
 from io import BytesIO
 from PIL import Image
@@ -21,6 +21,7 @@ import os
 import zipfile
 from pathlib import Path
 import re
+import html
 
 # ============================================================================
 # SPOTIFY API AUTHENTICATION
@@ -156,10 +157,42 @@ def extract_track_id_from_uri(track_uri: str) -> Optional[str]:
     else:
         return None
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
-def search_album_cover(sp, artist_name: str, album_name: str, track_uri: str = None) -> Optional[Dict]:
+class SpotifyUnavailableError(Exception):
+    """Spotify kept answering with rate-limit, server or network errors after retrying."""
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """Rate limits (429), Spotify server errors (5xx) and network problems are worth retrying.
+    Anything else (404 track not found, 400 bad query, a bug) is not."""
+    if isinstance(exc, SpotifyException):
+        status = exc.http_status or 0
+        return status == 429 or status >= 500
+    return isinstance(exc, (requests.exceptions.ConnectionError,
+                            requests.exceptions.Timeout,
+                            requests.exceptions.RetryError))
+
+
+def _retry_delay(exc: Exception, attempt: int, cap: float = 30) -> float:
+    """Seconds to wait before retry number `attempt` (1-based).
+
+    Honours Spotify's Retry-After header (capped, so one bad response can't hang
+    the app), otherwise backs off exponentially: 2s, 4s, 8s... up to 10s.
     """
-    Search for an album on Spotify and return cover image URL if found.
+    headers = getattr(exc, "headers", None)
+    retry_after = headers.get("Retry-After") if hasattr(headers, "get") else None
+    try:
+        if retry_after is not None:
+            return min(float(retry_after), cap)
+    except (TypeError, ValueError):
+        pass
+    return min(2 * 2 ** (attempt - 1), 10)
+
+
+def _search_album_cover_once(sp, artist_name: str, album_name: str, track_uri: str = None) -> Optional[Dict]:
+    """
+    One attempt at finding an album cover. Returns None when there is simply no
+    match (or a non-retryable error), but lets retryable errors (rate limits,
+    server/network errors) propagate so search_album_cover() can retry them.
     Uses track_uri first if available, then falls back to text search.
     
     Args:
@@ -208,6 +241,8 @@ def search_album_cover(sp, artist_name: str, album_name: str, track_uri: str = N
                                 'source': 'track_uri'
                             }
                 except Exception as e:
+                    if _is_retryable(e):
+                        raise  # rate limit / outage: retry instead of falling back to more requests
                     # Log the error but continue to fallback methods
                     print(f"Track URI lookup failed for {track_uri}: {str(e)}")
         
@@ -339,11 +374,8 @@ def search_album_cover(sp, artist_name: str, album_name: str, track_uri: str = N
             if best_match and best_score > 80:
                 images = best_match.get('images', [])
                 if images:
-                    # Format all artists
-                    if len(album_artists) == 1:
-                        formatted_artists = album_artists[0]
-                    else:
-                        formatted_artists = f"{', '.join(album_artists)}"
+                    # Format all artists of the BEST match (not the last result in the loop)
+                    formatted_artists = ', '.join(best_artists)
                     
                     return {
                         'url': images[0]['url'],
@@ -360,8 +392,34 @@ def search_album_cover(sp, artist_name: str, album_name: str, track_uri: str = N
         return None
         
     except Exception as e:
+        if _is_retryable(e):
+            raise
         print(f"Error searching for {artist_name} - {album_name}: {str(e)}")
         return None
+
+
+def search_album_cover(sp, artist_name: str, album_name: str, track_uri: str = None,
+                       attempts: int = 3, sleep=None) -> Optional[Dict]:
+    """
+    Search for an album on Spotify and return its cover info, or None if not found.
+
+    Rate-limit (429), server (5xx) and network errors are retried up to `attempts`
+    times with a pause in between. If they persist, SpotifyUnavailableError is
+    raised so the caller can tell "Spotify is unavailable" apart from "no match".
+    """
+    wait = sleep or time.sleep
+    for attempt in range(1, attempts + 1):
+        try:
+            return _search_album_cover_once(sp, artist_name, album_name, track_uri)
+        except Exception as exc:
+            if not _is_retryable(exc):
+                print(f"Error searching for {artist_name} - {album_name}: {exc}")
+                return None
+            if attempt == attempts:
+                raise SpotifyUnavailableError(
+                    f"Spotify still failing after {attempts} attempts: {exc}"
+                ) from exc
+            wait(_retry_delay(exc, attempt))
 
 def batch_search_album_covers(sp, albums_df: pd.DataFrame, 
                               artist_col: str = 'artist',
@@ -414,7 +472,15 @@ def batch_search_album_covers(sp, albums_df: pd.DataFrame,
         # Get track URI if available
         track_uri = row.get(track_uri_col) if track_uri_col and track_uri_col in row else None
         
-        result = search_album_cover(sp, row[artist_col], row[album_col], track_uri)
+        try:
+            result = search_album_cover(sp, row[artist_col], row[album_col], track_uri)
+        except SpotifyUnavailableError as exc:
+            st.warning(
+                f"Spotify is rate-limiting or unavailable, so the search stopped after "
+                f"{idx} of {total} albums. Covers found so far are shown; try again in a few minutes."
+            )
+            print(f"Cover search aborted: {exc}")
+            break
         
         if result:
             results_df.at[idx, 'cover_url'] = result['url']
@@ -576,6 +642,11 @@ def get_default_image_base64():
 # STREAMLIT DISPLAY FUNCTIONS
 # ============================================================================
 
+def _esc(value) -> str:
+    """HTML-escape text before it goes into markup (names can contain < > & ' ")."""
+    return html.escape(str(value), quote=True)
+
+
 def display_album_grid(albums_df: pd.DataFrame, 
                        cover_col: str = 'cover_url',
                        title_col: str = 'album',
@@ -613,14 +684,14 @@ def display_album_grid(albums_df: pd.DataFrame,
                             # If there is a Spotify URL, make the image clickable
                             if url_col and url_col in album and album[url_col] and pd.notna(album[url_col]):
                                 st.markdown(
-                                    f"<a href='{album[url_col]}' target='_blank'>"
-                                    f"<img src='{album[cover_col]}' style='width:100%; border-radius:8px;'>"
+                                    f"<a href='{_esc(album[url_col])}' target='_blank'>"
+                                    f"<img src='{_esc(album[cover_col])}' style='width:100%; border-radius:8px;'>"
                                     f"</a>",
                                     unsafe_allow_html=True
                                 )
                             else:
                                 st.markdown(
-                                    f"<img src='{album[cover_col]}' style='width:100%; border-radius:8px;'>",
+                                    f"<img src='{_esc(album[cover_col])}' style='width:100%; border-radius:8px;'>",
                                     unsafe_allow_html=True
                                 )
                         except Exception as e:
@@ -646,11 +717,11 @@ def display_album_grid(albums_df: pd.DataFrame,
                         artist_name = str(album[fallback_artist_col])
                     
                     st.markdown(
-                        f"<div style='word-wrap: break-word;'><strong>{album_title}</strong></div>",
+                        f"<div style='word-wrap: break-word;'><strong>{_esc(album_title)}</strong></div>",
                         unsafe_allow_html=True
                     )
                     st.markdown(
-                        f"<div style='word-wrap: break-word; color: #666; font-size: 0.9em;'>{artist_name}</div>",
+                        f"<div style='word-wrap: break-word; color: #666; font-size: 0.9em;'>{_esc(artist_name)}</div>",
                         unsafe_allow_html=True
                     )
                     
@@ -691,7 +762,7 @@ def display_album_carousel(albums_df: pd.DataFrame,
         if album.get(cover_col) and pd.notna(album[cover_col]):
             try:
                 # Use URL directly in img tag
-                img_html = f"<img src='{album[cover_col]}' style='width:150px; height:150px; object-fit:cover; border-radius:8px;'>"
+                img_html = f"<img src='{_esc(album[cover_col])}' style='width:150px; height:150px; object-fit:cover; border-radius:8px;'>"
             except Exception:
                 # Fall back to default
                 img_html = f"<img src='data:image/png;base64,{default_img_base64}' style='width:150px; height:150px; object-fit:cover; border-radius:8px;'>"
@@ -717,13 +788,13 @@ def display_album_carousel(albums_df: pd.DataFrame,
         if url_col and url_col in album and album[url_col] and pd.notna(album[url_col]):
             item_html = f'''
             <div style="display: inline-block; margin-right: 15px; text-align: center; width: 150px; vertical-align: top;">
-                <a href="{album[url_col]}" target="_blank">
+                <a href="{_esc(album[url_col])}" target="_blank">
                     {img_html}
                 </a>
                 <div style="font-size: 12px; margin-top: 5px; width: 150px;">
-                    <div style="word-wrap: break-word; white-space: normal;"><strong>{title_text}</strong></div>
-                    <div style="word-wrap: break-word; white-space: normal; color: #666;">{artist_name}</div>
-                    <div style="color: #999; font-size: 11px; white-space: normal;">{plays_text}</div>
+                    <div style="word-wrap: break-word; white-space: normal;"><strong>{_esc(title_text)}</strong></div>
+                    <div style="word-wrap: break-word; white-space: normal; color: #666;">{_esc(artist_name)}</div>
+                    <div style="color: #999; font-size: 11px; white-space: normal;">{_esc(plays_text)}</div>
                 </div>
             </div>
             '''
@@ -732,9 +803,9 @@ def display_album_carousel(albums_df: pd.DataFrame,
             <div style="display: inline-block; margin-right: 15px; text-align: center; width: 150px; vertical-align: top;">
                 {img_html}
                 <div style="font-size: 12px; margin-top: 5px; width: 150px;">
-                    <div style="word-wrap: break-word; white-space: normal;"><strong>{title_text}</strong></div>
-                    <div style="word-wrap: break-word; white-space: normal; color: #666;">{artist_name}</div>
-                    <div style="color: #999; font-size: 11px; white-space: normal;">{plays_text}</div>
+                    <div style="word-wrap: break-word; white-space: normal;"><strong>{_esc(title_text)}</strong></div>
+                    <div style="word-wrap: break-word; white-space: normal; color: #666;">{_esc(artist_name)}</div>
+                    <div style="color: #999; font-size: 11px; white-space: normal;">{_esc(plays_text)}</div>
                 </div>
             </div>
             '''
