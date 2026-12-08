@@ -2,7 +2,9 @@
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import numpy as np
+from scipy.stats import gaussian_kde
 import io
 import gc
 import os
@@ -17,10 +19,12 @@ from spotify_api import (
     create_album_covers_zip,
 )
 from timezone_utils import (
-    localize_streaming_df, open_geoip_reader, find_geoip_db, download_geoip_db,
+    localize_streaming_df,
+    open_geoip_reader,
+    find_geoip_db,
+    download_geoip_db,
 )
 from chart_utils import format_date_range, show_chart
-
 
 # ============================================================================
 # UNZIP FILE FUNCTIONS
@@ -118,18 +122,22 @@ st.set_page_config(page_title="Spotify Extended Streaming History", layout="wide
 
 def create_timeline_chart(aggregates, frequency, analysis_type):
     """Create timeline chart based on selected frequency and analysis type"""
+    is_playtime = analysis_type == 'Total Playtime'
+
     if frequency == 'Daily':
         data = aggregates['daily_listens'].copy()
         data['date_dt'] = pd.to_datetime(data['date'])
         
-        if analysis_type == 'Total Playtime':
+        if is_playtime:
             y_col = 'total_hours'
             title = 'Daily Listening Time'
             y_label = 'Hours Played'
+            y_hoverlabel = 'Hours'
         else:
             y_col = 'count'
-            title = 'Daily Listening Activity'
+            title = 'Daily Number of Plays'
             y_label = 'Number of Plays'
+            y_hoverlabel = 'Plays'
         
         fig = px.bar(data, x='date_dt', y=y_col, 
                      title=title,
@@ -138,14 +146,16 @@ def create_timeline_chart(aggregates, frequency, analysis_type):
     else:  # Monthly
         data = aggregates['monthly_listens'].copy()
         
-        if analysis_type == 'Total Playtime':
+        if is_playtime:
             y_col = 'total_hours'
             title = 'Monthly Listening Time'
             y_label = 'Hours Played'
+            y_hoverlabel = 'Hours'
         else:
             y_col = 'count'
-            title = 'Monthly Listening Activity'
+            title = 'Monthly Number of Plays'
             y_label = 'Number of Plays'
+            y_hoverlabel = 'Plays'
             
         fig = px.bar(data, x='month', y=y_col,
                     title=title,
@@ -156,6 +166,10 @@ def create_timeline_chart(aggregates, frequency, analysis_type):
         showlegend=False,
         height=400
     )
+    
+    fmt = ".2f" if is_playtime else "d"
+    fig.update_traces(hovertemplate=f"Date:  %{{x:.}}<br />{y_hoverlabel}: %{{y:{fmt}}}")
+    
     return fig
 
 def create_top_artists_chart(aggregates, top_n, analysis_type):
@@ -395,6 +409,46 @@ def create_weekday_hour_heatmap(matrix, title='Hours played by day and hour', we
     return fig
 
 
+def create_3d_weekday_hour_heatmap(matrix, title='3D Hours played by day and hour', week_start='Sunday'):
+    """3D surface plot of hours played: x = hour of day, y = day of week, z = hours.
+
+    `matrix` is a 7x24 array of hours played (row 0 = Sunday, col 0 = midnight).
+    `week_start` is 'Sunday' (Sunday..Saturday) or 'Monday' (Monday..Sunday).
+    """
+    order = list(range(7)) if week_start == 'Sunday' else [1, 2, 3, 4, 5, 6, 0]
+    matrix = np.asarray(matrix, dtype=float)[order]
+    day_names = [WEEKDAY_NAMES[i] for i in order]
+
+    fig = go.Figure(data=[
+        go.Surface(
+            z=matrix,
+            x=HOUR_LABELS,
+            y=day_names,
+            colorscale='plasma',
+            colorbar=dict(title='Hours'),
+            hovertemplate=(
+                '%{y}, %{x}<br>'
+                '%{z:.2f} hours played<extra></extra>'
+            ),
+        )
+    ])
+
+    fig.update_layout(
+        title=dict(text=title, x=0, xanchor='left'),
+        height=650,
+        margin=dict(t=80, l=0, r=0, b=0),
+        scene=dict(
+            xaxis=dict(title='Hour of day', tickangle=-45),
+            yaxis=dict(title='Day of week', autorange='reversed'),
+            zaxis=dict(title='Hours played'),
+            camera=dict(
+                eye=dict(x=1.6, y=-1.6, z=1.0)  # angled view so peaks are visible
+            ),
+        ),
+    )
+    return fig
+
+
 def _find_extreme(totals, names, pick_max):
     """Return (label, hours_text) for the highest or lowest value in `totals`.
 
@@ -441,6 +495,193 @@ def show_highlight_metrics(heat):
             col.metric(f"{row_name} {kind} ({hours})", value)
 
 
+def _add_average_line(fig, avg_value, label):
+    """Add a dashed horizontal reference line at `avg_value` with a label."""
+    fig.add_hline(
+        y=avg_value,
+        line_dash='dash',
+        line_color='green',
+        line_width=2,
+        annotation_text=f"{label}: {avg_value:.2f} h",
+        annotation_position='top left',
+        annotation_font=dict(color='green', size=15),
+    )
+    return fig
+
+
+def create_hour_of_day_chart(heat, title='Total hours played by hour of day', show_avg=True):
+    """Bar chart of hours played summed across all weekdays for each hour."""
+    totals = np.asarray(heat, dtype=float).sum(axis=0)  # sum over days -> 24 values
+
+    df = pd.DataFrame({
+        'hour_label': HOUR_LABELS,
+        'hours': totals,
+    })
+
+    fig = px.bar(
+        df,
+        x='hour_label',
+        y='hours',
+        title=title,
+        labels={'hour_label': 'Hour of day', 'hours': 'Hours played'},
+    )
+    fig.update_xaxes(tickangle=-45)
+    fig.update_traces(
+        hovertemplate='%{x}<br>%{y:.2f} hours played<extra></extra>',
+    )
+    fig.update_layout(
+        height=400,
+        showlegend=False,
+        xaxis=dict(showgrid=False),
+        yaxis=dict(showgrid=True, gridwidth=1, gridcolor='lightgray'),
+        margin=dict(t=90),  # room for the annotation
+    )
+
+    if show_avg:
+        # Average across the 24 hour slots (per hour-of-day slot)
+        avg = totals.mean()
+        _add_average_line(fig, avg, 'Avg per hour slot')
+        
+    return fig
+
+
+def create_day_of_week_chart(heat, title='Total hours played by day of week',
+                             week_start='Sunday', show_avg=True):
+    """Bar chart of hours played summed across all hours for each weekday."""
+    order = list(range(7)) if week_start == 'Sunday' else [1, 2, 3, 4, 5, 6, 0]
+    matrix = np.asarray(heat, dtype=float)[order]
+    totals = matrix.sum(axis=1)  # sum over hours -> 7 values
+    day_names = [WEEKDAY_NAMES[i] for i in order]
+
+    df = pd.DataFrame({
+        'day': day_names,
+        'hours': totals,
+    })
+
+    fig = px.bar(
+        df,
+        x='day',
+        y='hours',
+        title=title,
+        labels={'day': 'Day of week', 'hours': 'Hours played'},
+    )
+    fig.update_traces(
+        hovertemplate='%{x}<br>%{y:.2f} hours played<extra></extra>',
+    )
+    fig.update_layout(
+        height=400,
+        showlegend=False,
+        xaxis=dict(showgrid=False),
+        yaxis=dict(showgrid=True, gridwidth=1, gridcolor='lightgray'),
+        margin=dict(t=90),
+    )
+
+    if show_avg:
+        # Average across the 7 day slots (per day-of-week slot)
+        avg = totals.mean()
+        _add_average_line(fig, avg, 'Avg per day')
+        
+    return fig
+
+
+def _hour_bucket_pairs(df):
+    """Expand each play into (hour_of_day, hours_played) for every hour it covers.
+
+    Same splitting logic as compute_weekday_hour_playtime: a play that straddles
+    an hour boundary contributes the fraction of an hour it actually spent in
+    each hour. Returns two arrays ready for a weighted KDE.
+    """
+    if df is None or df.empty:
+        return np.array([]), np.array([])
+
+    end = df['ts'].reset_index(drop=True)
+    ms = df['ms_played'].to_numpy(dtype='int64')
+    start = end - pd.to_timedelta(ms, unit='ms')
+
+    start_floor = start.dt.floor('h')
+    end_floor = end.dt.floor('h')
+    n_buckets = ((end_floor - start_floor) // pd.Timedelta(hours=1)).to_numpy() + 1
+
+    rep = np.repeat(np.arange(len(end)), n_buckets)
+    offset = np.arange(n_buckets.sum()) - np.repeat(np.cumsum(n_buckets) - n_buckets, n_buckets)
+    bucket_start = start_floor.to_numpy()[rep] + offset.astype('timedelta64[h]')
+    bucket_end = bucket_start + np.timedelta64(1, 'h')
+
+    overlap_start = np.maximum(bucket_start, start.to_numpy()[rep])
+    overlap_end = np.minimum(bucket_end, end.to_numpy()[rep])
+    hours = (overlap_end - overlap_start) / np.timedelta64(1, 'h')
+
+    hour_of_day = pd.DatetimeIndex(bucket_start).hour.to_numpy()
+    return hour_of_day, hours
+
+
+def create_hour_kde_chart(df, title='Distribution of Listening Across Hours of Day',
+                          bw_adjust=1.0, fill=True):
+    """KDE of hours played by hour of day, weighted by time spent in each hour.
+    The KDE is wrapped periodically so the curve
+    doesn't falsely dip at 0h and 23h.
+    """
+    hours_arr, weights = _hour_bucket_pairs(df)
+
+    fig = go.Figure()
+
+    if len(hours_arr) == 0 or weights.sum() <= 0:
+        fig.update_layout(
+            title=title, height=400,
+            xaxis=dict(title='Hour of day', tickvals=list(range(0, 24, 2)),
+                       ticktext=[HOUR_LABELS[h] for h in range(0, 24, 2)]),
+            yaxis=dict(title='Probability per hour'),
+        )
+        return fig
+
+    # Periodic wrap: duplicate samples at -24 and +24 so the KDE is smooth across
+    # midnight, then evaluate only on [0, 24).
+    xs = np.linspace(0, 24, 400)
+    wrapped_x = np.concatenate([hours_arr - 24, hours_arr, hours_arr + 24])
+    wrapped_w = np.concatenate([weights, weights, weights])
+
+    try:
+        kde = gaussian_kde(wrapped_x, weights=wrapped_w,
+                           bw_method='scott')
+        # bw_method='scott' scaled by bw_adjust for smoothing control
+        kde.set_bandwidth(kde.factor * bw_adjust)
+        density = kde(xs)
+    except Exception:
+        # Degenerate case: all weight in one hour (zero variance) -> spike
+        density = np.zeros_like(xs)
+        density[np.argmin(np.abs(xs - hours_arr[0]))] = 1.0
+
+    # Raw KDE: density integrates to 1 over the 24h window.
+    y = density
+
+    fig.add_trace(go.Scatter(
+        x=xs, y=y, mode='lines',
+        line=dict(color='#2e7d32', width=2.5),
+        fill='tozeroy' if fill else None,
+        fillcolor='rgba(46, 125, 50, 0.25)' if fill else None,
+        name='Probability density',
+        hovertemplate='%{x:.1f}h<br>%{y:.4f} per hour<extra></extra>',
+    ))
+
+    # Tick labels every 2 hours, using the same AM/PM labels as the heatmap
+    tick_hours = list(range(0, 24, 2))
+    fig.update_xaxes(
+        tickvals=tick_hours,
+        ticktext=[HOUR_LABELS[h] for h in tick_hours],
+        title='Hour of day',
+        range=[0, 24],
+    )
+    fig.update_yaxes(title='Probability per hour')
+    fig.update_layout(
+        height=400,
+        showlegend=False,
+        title=title,
+        margin=dict(t=90),
+        hovermode='x unified',
+    )
+    return fig
+
+
 # TODO: Fix hover labels
 # TODO: Improve hover info
 # TODO: Create an individual song/artist/album analysis page
@@ -453,11 +694,11 @@ def create_cumulative_timeline_chart(aggregates, frequency, analysis_type):
         
         if analysis_type == 'Total Playtime':
             y_col = 'total_hours'
-            title = 'Cumulative Listening Time'
+            title = 'Cumulative Playtime'
             y_label = 'Cumulative Hours Played'
         else:
             y_col = 'count'
-            title = 'Cumulative Listening Activity'
+            title = 'Cumulative Plays'
             y_label = 'Cumulative Number of Plays'
         
         # Calculate cumulative sum
@@ -1512,7 +1753,7 @@ def main():
         with col1:
             if analysis_type == 'Total Playtime':
                 total_value = aggregates['filtered_df']['hours_played'].sum()
-                st.metric("Total Playtime", f"{total_value:.1f} hours")
+                st.metric("Total Playtime", f"{total_value:.2f} hours")
             else:
                 total_value = len(aggregates['filtered_df'])
                 st.metric("Total Plays", f"{total_value:,}")
@@ -1520,15 +1761,15 @@ def main():
         with col2:
             if analysis_type == 'Total Playtime':
                 avg_value = aggregates['daily_listens']['total_hours'].mean()
-                st.metric("Average Per Day", f"{avg_value:.1f} hours")
+                st.metric("Average Per Day", f"{avg_value:.2f} hours", help="(on days that you listened)")
             else:
                 avg_value = aggregates['daily_listens']['count'].mean()
-                st.metric("Average Plays Per Day", f"{avg_value:.1f}")
+                st.metric("Average Plays Per Day", f"{avg_value:.2f}", help="(on days that you listened)")
 
         with col3:
             if analysis_type == 'Total Playtime':
                 peak_data = aggregates['daily_listens'].loc[aggregates['daily_listens']['total_hours'].idxmax()]
-                st.metric("Peak Listening Day", f"{peak_data['total_hours']:.1f} hours")
+                st.metric("Peak Listening Day", f"{peak_data['total_hours']:.2f} hours")
             else:
                 peak_data = aggregates['daily_listens'].loc[aggregates['daily_listens']['count'].idxmax()]
                 st.metric("Peak Listening Day", f"{peak_data['count']} plays")
@@ -1575,7 +1816,7 @@ def main():
             if analysis_type == 'Total Playtime':
                 top_artist = aggregates['top_artists_time'].index[0]
                 top_artist_value = aggregates['top_artists_time'].iloc[0]
-                st.metric("Top Artist", f"{top_artist} ({top_artist_value:.1f} hours)")
+                st.metric("Top Artist", f"{top_artist} ({top_artist_value:.2f} hours)")
             else:
                 top_artist = aggregates['top_artists_count'].index[0]
                 top_artist_value = aggregates['top_artists_count'].iloc[0]
@@ -1650,7 +1891,7 @@ def main():
             with col2:
                 st.metric(
                     "Total Listening Time",
-                    f"{podcast_data['df']['hours_played'].sum():.1f} hrs"
+                    f"{podcast_data['df']['hours_played'].sum():.2f} hrs"
                 )
 
             with col3:
@@ -1692,9 +1933,8 @@ def main():
             st.write("**Filter Summary**")
             st.metric("Total Plays in Filter", f"{len(aggregates['filtered_df']):,}")
 
-            # ADD THIS LINE for Total Playtime:
             total_hours = aggregates['filtered_df']['hours_played'].sum()
-            st.metric("Total Playtime in Filter", f"{total_hours:.1f} hours")
+            st.metric("Total Playtime in Filter", f"{total_hours:.2f} hours")
 
             st.metric("Date Range", f"{aggregates['filtered_df']['date'].min()} to {aggregates['filtered_df']['date'].max()}")
             st.metric("Filtered Artists", f"{aggregates['filtered_df']['master_metadata_album_artist_name'].nunique():,}")
@@ -1808,6 +2048,49 @@ def main():
             show_chart(create_weekday_hour_heatmap(heat, week_start=week_start))
 
             show_highlight_metrics(heat)
+
+            total_hours = aggregates['filtered_df']['hours_played'].sum()
+            st.metric("Total Playtime in Filter", f"{total_hours:.2f} hours")
+
+            with st.expander("View as 3D surface"):
+                st.caption(
+                    "Peaks are your busiest day-and-hour slots; valleys are quiet ones. "
+                    "Drag to rotate, scroll to zoom. The 2D heatmap above is easier to read "
+                    "exact values from. This is mainly for shape/impact."
+                )
+                show_chart(create_3d_weekday_hour_heatmap(heat, week_start=week_start))
+
+            # Hour-of-day and day-of-week totals
+            st.subheader("Totals by hour and by day")
+            
+            # Toggle for the average line
+            show_avg_lines = st.toggle(
+                "Show average line", 
+                value=False,
+                help="Overlay a dashed red line showing the average hours played per hour/day slot."
+            )
+            
+            col1, col2 = st.columns(2)
+            with col1:
+                show_chart(
+                    create_hour_of_day_chart(heat, show_avg=show_avg_lines), 
+                    use_container_width=True
+                )
+            with col2:
+                show_chart(
+                    create_day_of_week_chart(heat, week_start=week_start, show_avg=show_avg_lines), 
+                    use_container_width=True
+                )
+
+            st.subheader("Listening distribution across the day")
+            st.markdown(
+                ":green[**KDE (kernel density estimate)**]",
+                help="**How to read this:** a smoothed curve of when your listening time happens.  \n"
+                    "The y-axis is **probability density per hour**; the area under the curve sums to 1 "
+                    "(100% of listening time), so a taller point means listening time concentrates there. "
+                    "The curve wraps across midnight, so quiet overnight hours appear as a genuine dip, not an edge artifact."
+            )
+            show_chart(create_hour_kde_chart(fdf_heat))
 
     with tab7:
         st.subheader("🎨 Top Albums - Cover Gallery")
