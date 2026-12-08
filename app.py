@@ -122,18 +122,22 @@ st.set_page_config(page_title="Spotify Extended Streaming History", layout="wide
 
 def create_timeline_chart(aggregates, frequency, analysis_type):
     """Create timeline chart based on selected frequency and analysis type"""
+    is_playtime = analysis_type == 'Total Playtime'
+
     if frequency == 'Daily':
         data = aggregates['daily_listens'].copy()
         data['date_dt'] = pd.to_datetime(data['date'])
         
-        if analysis_type == 'Total Playtime':
+        if is_playtime:
             y_col = 'total_hours'
             title = 'Daily Listening Time'
             y_label = 'Hours Played'
+            y_hoverlabel = 'Hours'
         else:
             y_col = 'count'
-            title = 'Daily Listening Activity'
+            title = 'Daily Number of Plays'
             y_label = 'Number of Plays'
+            y_hoverlabel = 'Plays'
         
         fig = px.bar(data, x='date_dt', y=y_col, 
                      title=title,
@@ -142,14 +146,16 @@ def create_timeline_chart(aggregates, frequency, analysis_type):
     else:  # Monthly
         data = aggregates['monthly_listens'].copy()
         
-        if analysis_type == 'Total Playtime':
+        if is_playtime:
             y_col = 'total_hours'
             title = 'Monthly Listening Time'
             y_label = 'Hours Played'
+            y_hoverlabel = 'Hours'
         else:
             y_col = 'count'
-            title = 'Monthly Listening Activity'
+            title = 'Monthly Number of Plays'
             y_label = 'Number of Plays'
+            y_hoverlabel = 'Plays'
             
         fig = px.bar(data, x='month', y=y_col,
                     title=title,
@@ -160,6 +166,10 @@ def create_timeline_chart(aggregates, frequency, analysis_type):
         showlegend=False,
         height=400
     )
+    
+    fmt = ".2f" if is_playtime else "d"
+    fig.update_traces(hovertemplate=f"Date:  %{{x:.}}<br />{y_hoverlabel}: %{{y:{fmt}}}")
+    
     return fig
 
 def create_top_artists_chart(aggregates, top_n, analysis_type):
@@ -494,7 +504,7 @@ def _add_average_line(fig, avg_value, label):
         line_width=2,
         annotation_text=f"{label}: {avg_value:.2f} h",
         annotation_position='top left',
-        annotation_font=dict(color='green', size=14),
+        annotation_font=dict(color='green', size=15),
     )
     return fig
 
@@ -684,11 +694,11 @@ def create_cumulative_timeline_chart(aggregates, frequency, analysis_type):
         
         if analysis_type == 'Total Playtime':
             y_col = 'total_hours'
-            title = 'Cumulative Listening Time'
+            title = 'Cumulative Playtime'
             y_label = 'Cumulative Hours Played'
         else:
             y_col = 'count'
-            title = 'Cumulative Listening Activity'
+            title = 'Cumulative Plays'
             y_label = 'Cumulative Number of Plays'
         
         # Calculate cumulative sum
@@ -1743,7 +1753,7 @@ def main():
         with col1:
             if analysis_type == 'Total Playtime':
                 total_value = aggregates['filtered_df']['hours_played'].sum()
-                st.metric("Total Playtime", f"{total_value:.1f} hours")
+                st.metric("Total Playtime", f"{total_value:.2f} hours")
             else:
                 total_value = len(aggregates['filtered_df'])
                 st.metric("Total Plays", f"{total_value:,}")
@@ -1751,15 +1761,15 @@ def main():
         with col2:
             if analysis_type == 'Total Playtime':
                 avg_value = aggregates['daily_listens']['total_hours'].mean()
-                st.metric("Average Per Day", f"{avg_value:.1f} hours")
+                st.metric("Average Per Day", f"{avg_value:.2f} hours", help="(on days that you listened)")
             else:
                 avg_value = aggregates['daily_listens']['count'].mean()
-                st.metric("Average Plays Per Day", f"{avg_value:.1f}")
+                st.metric("Average Plays Per Day", f"{avg_value:.2f}", help="(on days that you listened)")
 
         with col3:
             if analysis_type == 'Total Playtime':
                 peak_data = aggregates['daily_listens'].loc[aggregates['daily_listens']['total_hours'].idxmax()]
-                st.metric("Peak Listening Day", f"{peak_data['total_hours']:.1f} hours")
+                st.metric("Peak Listening Day", f"{peak_data['total_hours']:.2f} hours")
             else:
                 peak_data = aggregates['daily_listens'].loc[aggregates['daily_listens']['count'].idxmax()]
                 st.metric("Peak Listening Day", f"{peak_data['count']} plays")
@@ -1806,7 +1816,7 @@ def main():
             if analysis_type == 'Total Playtime':
                 top_artist = aggregates['top_artists_time'].index[0]
                 top_artist_value = aggregates['top_artists_time'].iloc[0]
-                st.metric("Top Artist", f"{top_artist} ({top_artist_value:.1f} hours)")
+                st.metric("Top Artist", f"{top_artist} ({top_artist_value:.2f} hours)")
             else:
                 top_artist = aggregates['top_artists_count'].index[0]
                 top_artist_value = aggregates['top_artists_count'].iloc[0]
@@ -1881,7 +1891,7 @@ def main():
             with col2:
                 st.metric(
                     "Total Listening Time",
-                    f"{podcast_data['df']['hours_played'].sum():.1f} hrs"
+                    f"{podcast_data['df']['hours_played'].sum():.2f} hrs"
                 )
 
             with col3:
@@ -1923,9 +1933,8 @@ def main():
             st.write("**Filter Summary**")
             st.metric("Total Plays in Filter", f"{len(aggregates['filtered_df']):,}")
 
-            # ADD THIS LINE for Total Playtime:
             total_hours = aggregates['filtered_df']['hours_played'].sum()
-            st.metric("Total Playtime in Filter", f"{total_hours:.1f} hours")
+            st.metric("Total Playtime in Filter", f"{total_hours:.2f} hours")
 
             st.metric("Date Range", f"{aggregates['filtered_df']['date'].min()} to {aggregates['filtered_df']['date'].max()}")
             st.metric("Filtered Artists", f"{aggregates['filtered_df']['master_metadata_album_artist_name'].nunique():,}")
@@ -2040,6 +2049,9 @@ def main():
 
             show_highlight_metrics(heat)
 
+            total_hours = aggregates['filtered_df']['hours_played'].sum()
+            st.metric("Total Playtime in Filter", f"{total_hours:.2f} hours")
+
             with st.expander("View as 3D surface"):
                 st.caption(
                     "Peaks are your busiest day-and-hour slots; valleys are quiet ones. "
@@ -2072,9 +2084,8 @@ def main():
 
             st.subheader("Listening distribution across the day")
             st.markdown(
-                "KDE (kernel density estimate)",
-                help="KDE (kernel density estimate)  \n"
-                    "**How to read this:** a smoothed curve of *when* your listening time happens.  \n"
+                ":green[**KDE (kernel density estimate)**]",
+                help="**How to read this:** a smoothed curve of when your listening time happens.  \n"
                     "The y-axis is **probability density per hour**; the area under the curve sums to 1 "
                     "(100% of listening time), so a taller point means listening time concentrates there. "
                     "The curve wraps across midnight, so quiet overnight hours appear as a genuine dip, not an edge artifact."
