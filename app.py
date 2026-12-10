@@ -208,7 +208,7 @@ def create_top_artists_chart(aggregates, top_n, analysis_type):
         yaxis={'categoryorder': 'total ascending'},
         showlegend=False,
         coloraxis_showscale=False,
-        height=600,
+        height=1000 if top_n > 30 else 600,
         # Add grid lines for better readability
         xaxis=dict(
             showgrid=True,
@@ -316,7 +316,7 @@ def create_top_albums_chart(aggregates, top_n, analysis_type):
         yaxis={'categoryorder': 'total ascending'},
         showlegend=False,
         coloraxis_showscale=False,
-        height=600,
+        height=1000 if top_n > 30 else 600,
         # Add grid lines for better readability
         xaxis=dict(
             showgrid=True,
@@ -360,7 +360,7 @@ def create_top_podcasts_chart(top_shows: pd.Series, top_n: int = 20):
         yaxis={'categoryorder': 'total ascending'},
         showlegend=False,
         coloraxis_showscale=False,
-        height=600,
+        height=1000 if top_n > 30 else 600,
         # Add grid lines for better readability
         xaxis=dict(
             showgrid=True,
@@ -813,7 +813,7 @@ def create_cumulative_artist_chart(df, top_artists, top_n, frequency, analysis_t
     )
     
     fig.update_layout(
-        height=600, 
+        height=1200 if top_n > 30 else 600, 
         showlegend=True,
         legend=dict(
             traceorder='normal'  # This ensures the order is respected
@@ -893,7 +893,7 @@ def create_cumulative_song_chart(df, top_songs_data, top_n, frequency, analysis_
     )
     
     fig.update_layout(
-        height=600, 
+        height=1200 if top_n > 30 else 600, 
         showlegend=True,
         legend=dict(
             traceorder='normal'
@@ -968,7 +968,7 @@ def create_cumulative_album_chart(df, top_albums, top_n, frequency, analysis_typ
     )
     
     fig.update_layout(
-        height=600, 
+        height=1200 if top_n > 30 else 600, 
         showlegend=True,
         legend=dict(
             traceorder='normal'
@@ -1037,7 +1037,7 @@ def create_cumulative_podcasts_chart(
     )
 
     fig.update_layout(
-        height=600
+        height=1200 if top_n > 30 else 600
     )
 
     return fig
@@ -1742,7 +1742,7 @@ def main():
     df = st.session_state.df
 
     # Filters sidebar
-    st.sidebar.header("2. Analysis Filters")
+    st.sidebar.header("Analysis Filters")
 
     min_date = df['date'].min()
     max_date = df['date'].max()
@@ -1776,7 +1776,7 @@ def main():
     )
 
     # Analysis parameters
-    st.sidebar.header("3. Chart Settings")
+    st.sidebar.header("Chart Settings")
     analysis_type = st.sidebar.radio(
         "Analysis Type", 
         ['Number of Plays', 'Total Playtime'],
@@ -1786,7 +1786,7 @@ def main():
     timeline_freq = st.sidebar.radio("Timeline Frequency", ['Daily', 'Monthly'])
 
     # Clear cache button
-    st.sidebar.header("4. System")
+    st.sidebar.header("System")
     if st.sidebar.button("Clear Cache & Reload"):
         clear_cache_and_reload()
 
@@ -1885,7 +1885,7 @@ def main():
         artist_cumulative_fig = create_cumulative_artist_chart(
             aggregates['filtered_df'],
             aggregates['top_artists_count' if analysis_type == 'Number of Plays' else 'top_artists_time'],
-            min(top_n, 15),  # Limit for clarity
+            top_n,
             timeline_freq,
             analysis_type
         )
@@ -1917,7 +1917,7 @@ def main():
         song_cumulative_fig = create_cumulative_song_chart(
             aggregates['filtered_df'],
             aggregates['top_songs_count' if analysis_type == 'Number of Plays' else 'top_songs_time'],
-            min(top_n, 15),  # Limit for clarity
+            top_n,
             timeline_freq,
             analysis_type
         )
@@ -1933,7 +1933,7 @@ def main():
         album_cumulative_fig = create_cumulative_album_chart(
             aggregates['filtered_df'],
             aggregates['top_albums_count' if analysis_type == 'Number of Plays' else 'top_albums_time'],
-            min(top_n, 15),  # Limit for clarity
+            top_n,
             timeline_freq,
             analysis_type
         )
