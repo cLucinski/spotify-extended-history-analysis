@@ -2277,7 +2277,6 @@ def main():
                             st.session_state.albums_with_covers,
                             cover_col='cover_url',
                             title_col='album',
-                            #TODO: put cap on max label characters?
                             artist_col='album_artists_formatted',  # All album artists formatted
                             fallback_artist_col='artist',  # Original track artist as fallback
                             plays_col=value_label,
@@ -2410,7 +2409,7 @@ def main():
                 )
                 kde_smoothing = st.slider(
                     "Smoothing",
-                    min_value=0.75, max_value=3.0, value=1.0, step=0.25,
+                    min_value=0.75, max_value=3.0, value=1.5, step=0.25,
                     format="%.2fx",
                     help="1.00x is the automatic setting. Lower values show more detail "
                          "(and more noise); higher values give a smoother curve.",
