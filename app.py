@@ -10,6 +10,7 @@ import gc
 import os
 import uuid
 import zipfile
+from datetime import date, timedelta
 from zoneinfo import available_timezones
 from spotify_api import (
     get_spotify_client,
@@ -1756,11 +1757,61 @@ def main():
     min_date = df['date'].min()
     max_date = df['date'].max()
 
-    date_range = st.sidebar.date_input(
+    # --- Date range controls -------------------------------------------------
+    # The date picker is keyed so the quick-select buttons below can set it.
+    # Presets are relative to the end of the data (not today's date).
+    YEAR_PLACEHOLDER = "Year…"
+
+    # New data loaded (or first run): reset the range to the full span
+    if st.session_state.get('date_range_data_key') != st.session_state.get('data_key'):
+        st.session_state.date_range_input = (min_date, max_date)
+        st.session_state.date_range_year = YEAR_PLACEHOLDER
+        st.session_state.date_range_data_key = st.session_state.get('data_key')
+
+    def _set_date_range(start, end):
+        st.session_state.date_range_input = (max(start, min_date), min(end, max_date))
+        st.session_state.date_range_year = YEAR_PLACEHOLDER
+
+    def _set_year_range():
+        year = st.session_state.date_range_year
+        if year != YEAR_PLACEHOLDER:
+            st.session_state.date_range_input = (
+                max(date(year, 1, 1), min_date), min(date(year, 12, 31), max_date)
+            )
+
+    def _clear_year_pick():
+        # Picking dates by hand means the "Year" dropdown no longer applies
+        st.session_state.date_range_year = YEAR_PLACEHOLDER
+
+    st.sidebar.date_input(
         "Date Range",
-        value=[min_date, max_date],
         min_value=min_date,
-        max_value=max_date
+        max_value=max_date,
+        key="date_range_input",
+        on_change=_clear_year_pick,
+    )
+    date_range = st.session_state.date_range_input
+
+    st.sidebar.button(
+        "Full range",
+        key="date_preset_full",
+        on_click=_set_date_range,
+        args=(min_date, max_date),
+        use_container_width=True,
+    )
+    c1, c2 = st.sidebar.columns(2)
+    c1.button("30 days", key="date_preset_30d", use_container_width=True,
+              on_click=_set_date_range, args=(max_date - timedelta(days=29), max_date))
+    c2.button("1 year", key="date_preset_1y", use_container_width=True,
+              on_click=_set_date_range, args=(max_date - timedelta(days=364), max_date))
+    # c3.button("3 years", key="date_preset_3y", use_container_width=True,
+    #           on_click=_set_date_range, args=(max_date - timedelta(days=3 * 365 - 1), max_date))
+
+    st.sidebar.selectbox(
+        "Jump to a single year",
+        [YEAR_PLACEHOLDER] + list(range(max_date.year, min_date.year - 1, -1)),
+        key="date_range_year",
+        on_change=_set_year_range,
     )
 
     # Written-out date range, appended to every chart title by show_chart()
