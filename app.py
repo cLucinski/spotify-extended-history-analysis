@@ -10,6 +10,7 @@ import gc
 import os
 import uuid
 import zipfile
+from datetime import date, timedelta
 from zoneinfo import available_timezones
 from spotify_api import (
     get_spotify_client,
@@ -208,7 +209,7 @@ def create_top_artists_chart(aggregates, top_n, analysis_type):
         yaxis={'categoryorder': 'total ascending'},
         showlegend=False,
         coloraxis_showscale=False,
-        height=600,
+        height=1000 if top_n > 30 else 600,
         # Add grid lines for better readability
         xaxis=dict(
             showgrid=True,
@@ -216,15 +217,27 @@ def create_top_artists_chart(aggregates, top_n, analysis_type):
             gridcolor='lightgray'
         )
     )
-    
-    # # Customize color scale to make ranking more visible
-    # fig.update_coloraxes(
-    #     # colorbar_title="Rank",
-    #     # colorscale="plasma_r",  # Dark colors for lower ranks, bright for top ranks
-    #     showscale=False
-    # )
+
+    fig.update_traces(
+        hovertemplate=(
+            "Artist: %{y}<br>"
+            + x_label + ": %{x}<br>"
+            + "Rank: %{marker.color}<extra></extra>"
+        )
+    )
     
     return fig
+
+MAX_LABEL_CHARS = 50
+
+def truncate_label(text, max_chars=MAX_LABEL_CHARS):
+    """Shorten a song/album title for chart labels (result is at most max_chars long,
+    including the trailing ellipsis). Full titles stay in the data and hover text."""
+    text = str(text)
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars - 1].rstrip() + "…"
+
 
 def create_top_songs_chart(aggregates, top_n, analysis_type):
     """Create horizontal bar chart for top songs with rank-based coloring"""
@@ -243,6 +256,11 @@ def create_top_songs_chart(aggregates, top_n, analysis_type):
     # top_songs['short_track_name'] = top_songs['master_metadata_track_name'].apply(lambda x: x[:25] + '...' if len(x) > 25 else x[:25])
 
     top_songs['song_and_artist'] = top_songs['master_metadata_track_name'] + ' - ' + top_songs['master_metadata_album_artist_name']
+    # Axis label: title truncated to 50 chars, artist kept intact
+    top_songs['short_label'] = (
+        top_songs['master_metadata_track_name'].apply(truncate_label)
+        + ' - ' + top_songs['master_metadata_album_artist_name']
+    )
     
     # Create ranking column with "min" method to handle ties
     top_songs['rank'] = top_songs[x_col].rank(method="min", ascending=False).astype(int)
@@ -255,7 +273,8 @@ def create_top_songs_chart(aggregates, top_n, analysis_type):
         title=title,
         labels={x_col: x_label, 'song_and_artist': 'Song'},
         color='rank',
-        color_continuous_scale='plasma_r'
+        color_continuous_scale='plasma_r',
+        custom_data=['song_and_artist']
     )
     
     fig.update_layout(
@@ -268,6 +287,24 @@ def create_top_songs_chart(aggregates, top_n, analysis_type):
             showgrid=True,
             gridwidth=1,
             gridcolor='lightgray'
+        )
+    )
+    
+    # Show shortened labels on the axis. The bars stay keyed by the full
+    # "song - artist" text, so hover shows the full title and two titles that
+    # truncate identically can't merge into one bar.
+    fig.update_yaxes(
+        tickmode='array',
+        tickvals=top_songs['song_and_artist'].tolist(),
+        ticktext=top_songs['short_label'].tolist(),
+    )
+    # Plotly's default hover reuses the axis tick text (the shortened label), so
+    # build the tooltip from the full title instead.
+    fig.update_traces(
+        hovertemplate=(
+            "Song: %{customdata[0]}<br>"
+            + x_label + ": %{x}<br>"
+            + "Rank: %{marker.color}<extra></extra>"
         )
     )
     
@@ -310,18 +347,34 @@ def create_top_albums_chart(aggregates, top_n, analysis_type):
         labels={'value': x_label, 'album': 'Album'},
         color='rank',
         color_continuous_scale='plasma_r',
+        custom_data=['album'],
     )
     
     fig.update_layout(
         yaxis={'categoryorder': 'total ascending'},
         showlegend=False,
         coloraxis_showscale=False,
-        height=600,
+        height=1000 if top_n > 30 else 600,
         # Add grid lines for better readability
         xaxis=dict(
             showgrid=True,
             gridwidth=1,
             gridcolor='lightgray'
+        )
+    )
+    
+    # Shortened axis labels; bars stay keyed by the full album name (see songs chart)
+    fig.update_yaxes(
+        tickmode='array',
+        tickvals=chart_df['album'].tolist(),
+        ticktext=[truncate_label(a) for a in chart_df['album']],
+    )
+    # Hover from the full album name, not the shortened tick text
+    fig.update_traces(
+        hovertemplate=(
+            "Album: {customdata[0]}<br>"
+            + x_label + ": %{x}<br>"
+            + "Rank: %{marker.color}<extra></extra>"
         )
     )
     
@@ -360,7 +413,7 @@ def create_top_podcasts_chart(top_shows: pd.Series, top_n: int = 20):
         yaxis={'categoryorder': 'total ascending'},
         showlegend=False,
         coloraxis_showscale=False,
-        height=600,
+        height=1000 if top_n > 30 else 600,
         # Add grid lines for better readability
         xaxis=dict(
             showgrid=True,
@@ -813,7 +866,7 @@ def create_cumulative_artist_chart(df, top_artists, top_n, frequency, analysis_t
     )
     
     fig.update_layout(
-        height=600, 
+        height=1200 if top_n > 30 else 600, 
         showlegend=True,
         legend=dict(
             traceorder='normal'  # This ensures the order is respected
@@ -892,8 +945,18 @@ def create_cumulative_song_chart(df, top_songs_data, top_n, frequency, analysis_
         category_orders={"song_and_artist": legend_order}
     )
     
+    # Shorten legend entries (title truncated to 50 chars, artist kept). Only the
+    # legend name changes; hover text still shows the full title.
+    short_names = dict(zip(
+        top_songs['song_and_artist'],
+        top_songs['master_metadata_track_name'].apply(truncate_label)
+        + ' - ' + top_songs['master_metadata_album_artist_name'],
+    ))
+    for trace in fig.data:
+        trace.name = short_names.get(trace.name, trace.name)
+    
     fig.update_layout(
-        height=600, 
+        height=1200 if top_n > 30 else 600, 
         showlegend=True,
         legend=dict(
             traceorder='normal'
@@ -967,8 +1030,12 @@ def create_cumulative_album_chart(df, top_albums, top_n, frequency, analysis_typ
         category_orders={"master_metadata_album_album_name": legend_order}
     )
     
+    # Shorten legend entries; hover text still shows the full album name
+    for trace in fig.data:
+        trace.name = truncate_label(trace.name)
+    
     fig.update_layout(
-        height=600, 
+        height=1200 if top_n > 30 else 600, 
         showlegend=True,
         legend=dict(
             traceorder='normal'
@@ -1037,7 +1104,7 @@ def create_cumulative_podcasts_chart(
     )
 
     fig.update_layout(
-        height=600
+        height=1200 if top_n > 30 else 600
     )
 
     return fig
@@ -1567,145 +1634,167 @@ def render_podcast_section(df, date_range, min_seconds, timeline_freq, top_n):
 def main():
     st.title("Spotify Extended Streaming History Reader")
 
-    # File upload section
-    st.sidebar.header("1. Upload Your Data")
+    # Hide the date picker's built-in "Choose a date range" dropdown (Past Week, Past Month, ...). 
+    # Streamlit has no option for this and those presets are relative to today's date, not the end of the data; 
+    # the sidebar has its own presets instead. 
+    # The calendar popover renders outside the sidebar, so this has to be a global rule. 
+    # It matches the dropdown by its aria-label.
+    st.html("""
+    <style>
+    [data-baseweb="calendar"] div:has(> [data-baseweb="form-control-container"]):has([aria-label="Choose a date range"]) {
+        display: none !important;
+    }
+    </style>
+    """)
 
-    uploaded_files_raw = st.sidebar.file_uploader(
-        "Select Spotify JSON files, or just upload the zip Spotify sent you",
-        type=['json', 'zip'],
-        accept_multiple_files=True,
-        help="Upload your Streaming_History_Audio_*.json files individually, or upload the whole export zip (e.g. my_spotify_data.zip) and we'll pull the right files out automatically."
+    # Main-area slot for the loading spinner/progress bar, so they don't render inside the sidebar expander
+    loading_area = st.container()
+
+    # Collapse the load controls once data has been loaded
+    # (user can still re-open the expander to change files/filters)
+    controls_expander = st.sidebar.expander(
+        "Load Data & Filters",
+        expanded=not st.session_state.get('data_loaded', False),
     )
+    with controls_expander:
+        st.subheader("1. Upload Your Data")
 
-    uploaded_files = extract_audio_files_from_uploads(uploaded_files_raw) if uploaded_files_raw else []
-
-    current_files_signature = (
-        tuple((f.name, f.size) for f in uploaded_files)
-        if uploaded_files else None
-    )
-
-    # Add minimum seconds filter in sidebar
-    st.sidebar.header("2. Data Filters")
-    min_seconds = st.sidebar.slider(
-        "Minimum play time (seconds)",
-        min_value=0,
-        max_value=120,
-        value=30,
-        help="Filter out tracks played for less than this many seconds"
-    )
-
-    # Time zone settings
-    st.sidebar.header("Time Zone")
-    tz_mode_label = st.sidebar.radio(
-        "Show times in",
-        list(TZ_MODE_LABELS.keys()),
-        help=(
-            "Spotify exports timestamps in UTC. 'Auto' uses each play's IP address "
-            "(IPv4 or IPv6) and country to work out where you were listening, using "
-            "a GeoIP database stored with the app. IP addresses are only looked up "
-            "inside the app and never sent to any third-party service; the only "
-            "download is the database file itself."
-        ),
-    )
-    tz_mode = TZ_MODE_LABELS[tz_mode_label]
-
-    tz_options = sorted(available_timezones())
-    default_tz = "UTC"
-    mmdb_path = None
-
-    if tz_mode in ("auto", "fixed"):
-        default_tz = st.sidebar.selectbox(
-            "Time zone" if tz_mode == "fixed" else "Fallback time zone (e.g. your home zone)",
-            tz_options,
-            index=tz_options.index("UTC") if "UTC" in tz_options else 0,
-            help=(
-                "Used for every play." if tz_mode == "fixed" else
-                "Used when a play's zone can't be determined from its IP address, and "
-                "the country has more than one zone."
-            ),
+        uploaded_files_raw = st.file_uploader(
+            "Select Spotify JSON files, or just upload the zip Spotify sent you",
+            type=['json', 'zip'],
+            accept_multiple_files=True,
+            help="Upload your Streaming_History_Audio_*.json files individually, or upload the whole export zip (e.g. my_spotify_data.zip) and we'll pull the right files out automatically."
         )
 
-    if tz_mode == "auto":
-        mmdb_path = st.sidebar.text_input(
-            "GeoIP database path (.mmdb)",
-            value=DEFAULT_GEOIP_PATH,
-            help=(
-                "Path to a GeoLite2-City.mmdb file. If it isn't there, the app "
-                "downloads it automatically the first time it's needed. Without a "
-                "database, Auto mode falls back to the country's time zone when it "
-                "only has one, otherwise to the fallback zone."
-            ),
-        ).strip() or None
-        if get_geoip_reader(mmdb_path) is None:
-            st.sidebar.warning(
-                "GeoIP database not found and could not be downloaded (or `geoip2` "
-                "isn't installed) — using country and fallback zone only."
-            )
-            mmdb_path = None
-        else:
-            st.sidebar.caption(
-                "This product includes GeoLite2 data created by MaxMind, "
-                "available from https://www.maxmind.com"
-            )
+        uploaded_files = extract_audio_files_from_uploads(uploaded_files_raw) if uploaded_files_raw else []
 
-    tz_settings = (tz_mode, default_tz, mmdb_path)
-
-    # Mark data stale if inputs changed
-    if (
-        st.session_state.last_uploaded_files != current_files_signature
-        or st.session_state.last_min_seconds != min_seconds
-        or st.session_state.last_tz_settings != tz_settings
-    ):
-        st.session_state.data_stale = True
-
-
-
-    if uploaded_files:
-        total_size = sum(file.size for file in uploaded_files) / (1024 * 1024)
-        st.sidebar.info(f"Selected {len(uploaded_files)} files ({total_size:.1f} MB)")
-
-        load_button = st.sidebar.button(
-            "Load and Process Data",
-            type="primary" if st.session_state.data_stale else "secondary"
+        current_files_signature = (
+            tuple((f.name, f.size) for f in uploaded_files)
+            if uploaded_files else None
         )
 
-        if load_button:
-            with st.spinner("Loading and processing your Spotify data..."):
-                df = load_data_optimized(
-                    uploaded_files, current_files_signature, min_seconds,
-                    tz_mode, default_tz, mmdb_path, st.session_state.session_id
+        # Add minimum seconds filter in sidebar
+        st.subheader("2. Data Filters")
+        min_seconds = st.slider(
+            "Minimum play time (seconds)",
+            min_value=0,
+            max_value=120,
+            value=30,
+            help="Filter out tracks played for less than this many seconds"
+        )
+
+        # Time zone settings
+        st.subheader("Time Zone")
+        tz_mode_label = st.radio(
+            "Show times in",
+            list(TZ_MODE_LABELS.keys()),
+            help=(
+                "Spotify exports timestamps in UTC. 'Auto' uses each play's IP address "
+                "(IPv4 or IPv6) and country to work out where you were listening, using "
+                "a GeoIP database stored with the app. IP addresses are only looked up "
+                "inside the app and never sent to any third-party service; the only "
+                "download is the database file itself."
+            ),
+        )
+        tz_mode = TZ_MODE_LABELS[tz_mode_label]
+
+        tz_options = sorted(available_timezones())
+        default_tz = "UTC"
+        mmdb_path = None
+
+        if tz_mode in ("auto", "fixed"):
+            default_tz = st.selectbox(
+                "Time zone" if tz_mode == "fixed" else "Fallback time zone (e.g. your home zone)",
+                tz_options,
+                index=tz_options.index("UTC") if "UTC" in tz_options else 0,
+                help=(
+                    "Used for every play." if tz_mode == "fixed" else
+                    "Used when a play's zone can't be determined from its IP address, and "
+                    "the country has more than one zone."
+                ),
+            )
+
+        if tz_mode == "auto":
+            mmdb_path = st.text_input(
+                "GeoIP database path (.mmdb)",
+                value=DEFAULT_GEOIP_PATH,
+                help=(
+                    "Path to a GeoLite2-City.mmdb file. If it isn't there, the app "
+                    "downloads it automatically the first time it's needed. Without a "
+                    "database, Auto mode falls back to the country's time zone when it "
+                    "only has one, otherwise to the fallback zone."
+                ),
+            ).strip() or None
+            if get_geoip_reader(mmdb_path) is None:
+                st.warning(
+                    "GeoIP database not found and could not be downloaded (or `geoip2` "
+                    "isn't installed) — using country and fallback zone only."
+                )
+                mmdb_path = None
+            else:
+                st.caption(
+                    "This product includes GeoLite2 data created by MaxMind, "
+                    "available from https://www.maxmind.com"
                 )
 
-            if df.empty:
-                st.error("No data could be loaded. Please check your files.")
-                return
+        tz_settings = (tz_mode, default_tz, mmdb_path)
 
-            st.session_state.df = df
-            st.session_state.data_loaded = True
-            st.session_state.min_seconds = min_seconds
+        # Mark data stale if inputs changed
+        if (
+            st.session_state.last_uploaded_files != current_files_signature
+            or st.session_state.last_min_seconds != min_seconds
+            or st.session_state.last_tz_settings != tz_settings
+        ):
+            st.session_state.data_stale = True
 
-            # Persist comparison values
-            st.session_state.last_uploaded_files = current_files_signature
-            st.session_state.last_min_seconds = min_seconds
-            st.session_state.last_tz_settings = tz_settings
-            st.session_state.data_key = (
-                st.session_state.session_id, current_files_signature, min_seconds, tz_settings
+
+
+        if uploaded_files:
+            total_size = sum(file.size for file in uploaded_files) / (1024 * 1024)
+            st.info(f"Selected {len(uploaded_files)} files ({total_size:.1f} MB)")
+
+            load_button = st.button(
+                "Load and Process Data",
+                type="primary" if st.session_state.data_stale else "secondary"
             )
-            st.session_state.data_stale = False
 
-            st.rerun()
+            if load_button:
+                with loading_area, st.spinner("Loading and processing your Spotify data..."):
+                    df = load_data_optimized(
+                        uploaded_files, current_files_signature, min_seconds,
+                        tz_mode, default_tz, mmdb_path, st.session_state.session_id
+                    )
 
-            # Show filtering info
-            st.success(f"✅ Successfully loaded {len(df):,} listening records (≥{min_seconds}s plays)!")
+                if df.empty:
+                    st.error("No data could be loaded. Please check your files.")
+                    return
 
-            # Quick summary
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                st.metric("Date Range", f"{df['date'].min()} to {df['date'].max()}")
-            with col2:
-                st.metric("Total Plays", f"{len(df):,}")
-            with col3:
-                st.metric("Unique Artists", f"{df['master_metadata_album_artist_name'].nunique():,}")
+                st.session_state.df = df
+                st.session_state.data_loaded = True
+                st.session_state.min_seconds = min_seconds
+
+                # Persist comparison values
+                st.session_state.last_uploaded_files = current_files_signature
+                st.session_state.last_min_seconds = min_seconds
+                st.session_state.last_tz_settings = tz_settings
+                st.session_state.data_key = (
+                    st.session_state.session_id, current_files_signature, min_seconds, tz_settings
+                )
+                st.session_state.data_stale = False
+
+                st.rerun()
+
+                # Show filtering info
+                st.success(f"✅ Successfully loaded {len(df):,} listening records (≥{min_seconds}s plays)!")
+
+                # Quick summary
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.metric("Date Range", f"{df['date'].min()} to {df['date'].max()}")
+                with col2:
+                    st.metric("Total Plays", f"{len(df):,}")
+                with col3:
+                    st.metric("Unique Artists", f"{df['master_metadata_album_artist_name'].nunique():,}")
 
     # Check if data is loaded
     if not st.session_state.get('data_loaded', False):
@@ -1742,16 +1831,66 @@ def main():
     df = st.session_state.df
 
     # Filters sidebar
-    st.sidebar.header("2. Analysis Filters")
+    st.sidebar.header("Analysis Filters")
 
     min_date = df['date'].min()
     max_date = df['date'].max()
 
-    date_range = st.sidebar.date_input(
+    # --- Date range controls -------------------------------------------------
+    # The date picker is keyed so the quick-select buttons below can set it.
+    # Presets are relative to the end of the data (not today's date).
+    YEAR_PLACEHOLDER = "Year…"
+
+    # New data loaded (or first run): reset the range to the full span
+    if st.session_state.get('date_range_data_key') != st.session_state.get('data_key'):
+        st.session_state.date_range_input = (min_date, max_date)
+        st.session_state.date_range_year = YEAR_PLACEHOLDER
+        st.session_state.date_range_data_key = st.session_state.get('data_key')
+
+    def _set_date_range(start, end):
+        st.session_state.date_range_input = (max(start, min_date), min(end, max_date))
+        st.session_state.date_range_year = YEAR_PLACEHOLDER
+
+    def _set_year_range():
+        year = st.session_state.date_range_year
+        if year != YEAR_PLACEHOLDER:
+            st.session_state.date_range_input = (
+                max(date(year, 1, 1), min_date), min(date(year, 12, 31), max_date)
+            )
+
+    def _clear_year_pick():
+        # Picking dates by hand means the "Year" dropdown no longer applies
+        st.session_state.date_range_year = YEAR_PLACEHOLDER
+
+    st.sidebar.date_input(
         "Date Range",
-        value=[min_date, max_date],
         min_value=min_date,
-        max_value=max_date
+        max_value=max_date,
+        key="date_range_input",
+        on_change=_clear_year_pick,
+    )
+    date_range = st.session_state.date_range_input
+
+    st.sidebar.button(
+        "Full range",
+        key="date_preset_full",
+        on_click=_set_date_range,
+        args=(min_date, max_date),
+        use_container_width=True,
+    )
+    c1, c2 = st.sidebar.columns(2)
+    c1.button("30 days", key="date_preset_30d", use_container_width=True,
+              on_click=_set_date_range, args=(max_date - timedelta(days=29), max_date))
+    c2.button("1 year", key="date_preset_1y", use_container_width=True,
+              on_click=_set_date_range, args=(max_date - timedelta(days=364), max_date))
+    # c3.button("3 years", key="date_preset_3y", use_container_width=True,
+    #           on_click=_set_date_range, args=(max_date - timedelta(days=3 * 365 - 1), max_date))
+
+    st.sidebar.selectbox(
+        "Jump to a single year",
+        [YEAR_PLACEHOLDER] + list(range(max_date.year, min_date.year - 1, -1)),
+        key="date_range_year",
+        on_change=_set_year_range,
     )
 
     # Written-out date range, appended to every chart title by show_chart()
@@ -1776,7 +1915,7 @@ def main():
     )
 
     # Analysis parameters
-    st.sidebar.header("3. Chart Settings")
+    st.sidebar.header("Chart Settings")
     analysis_type = st.sidebar.radio(
         "Analysis Type", 
         ['Number of Plays', 'Total Playtime'],
@@ -1786,7 +1925,7 @@ def main():
     timeline_freq = st.sidebar.radio("Timeline Frequency", ['Daily', 'Monthly'])
 
     # Clear cache button
-    st.sidebar.header("4. System")
+    st.sidebar.header("System")
     if st.sidebar.button("Clear Cache & Reload"):
         clear_cache_and_reload()
 
@@ -1885,7 +2024,7 @@ def main():
         artist_cumulative_fig = create_cumulative_artist_chart(
             aggregates['filtered_df'],
             aggregates['top_artists_count' if analysis_type == 'Number of Plays' else 'top_artists_time'],
-            min(top_n, 15),  # Limit for clarity
+            top_n,
             timeline_freq,
             analysis_type
         )
@@ -1917,7 +2056,7 @@ def main():
         song_cumulative_fig = create_cumulative_song_chart(
             aggregates['filtered_df'],
             aggregates['top_songs_count' if analysis_type == 'Number of Plays' else 'top_songs_time'],
-            min(top_n, 15),  # Limit for clarity
+            top_n,
             timeline_freq,
             analysis_type
         )
@@ -1933,7 +2072,7 @@ def main():
         album_cumulative_fig = create_cumulative_album_chart(
             aggregates['filtered_df'],
             aggregates['top_albums_count' if analysis_type == 'Number of Plays' else 'top_albums_time'],
-            min(top_n, 15),  # Limit for clarity
+            top_n,
             timeline_freq,
             analysis_type
         )
