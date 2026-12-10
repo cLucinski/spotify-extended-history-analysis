@@ -217,15 +217,27 @@ def create_top_artists_chart(aggregates, top_n, analysis_type):
             gridcolor='lightgray'
         )
     )
-    
-    # # Customize color scale to make ranking more visible
-    # fig.update_coloraxes(
-    #     # colorbar_title="Rank",
-    #     # colorscale="plasma_r",  # Dark colors for lower ranks, bright for top ranks
-    #     showscale=False
-    # )
+
+    fig.update_traces(
+        hovertemplate=(
+            "Artist: %{y}<br>"
+            + x_label + ": %{x}<br>"
+            + "Rank: %{marker.color}<extra></extra>"
+        )
+    )
     
     return fig
+
+MAX_LABEL_CHARS = 50
+
+def truncate_label(text, max_chars=MAX_LABEL_CHARS):
+    """Shorten a song/album title for chart labels (result is at most max_chars long,
+    including the trailing ellipsis). Full titles stay in the data and hover text."""
+    text = str(text)
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars - 1].rstrip() + "…"
+
 
 def create_top_songs_chart(aggregates, top_n, analysis_type):
     """Create horizontal bar chart for top songs with rank-based coloring"""
@@ -244,6 +256,11 @@ def create_top_songs_chart(aggregates, top_n, analysis_type):
     # top_songs['short_track_name'] = top_songs['master_metadata_track_name'].apply(lambda x: x[:25] + '...' if len(x) > 25 else x[:25])
 
     top_songs['song_and_artist'] = top_songs['master_metadata_track_name'] + ' - ' + top_songs['master_metadata_album_artist_name']
+    # Axis label: title truncated to 50 chars, artist kept intact
+    top_songs['short_label'] = (
+        top_songs['master_metadata_track_name'].apply(truncate_label)
+        + ' - ' + top_songs['master_metadata_album_artist_name']
+    )
     
     # Create ranking column with "min" method to handle ties
     top_songs['rank'] = top_songs[x_col].rank(method="min", ascending=False).astype(int)
@@ -256,7 +273,8 @@ def create_top_songs_chart(aggregates, top_n, analysis_type):
         title=title,
         labels={x_col: x_label, 'song_and_artist': 'Song'},
         color='rank',
-        color_continuous_scale='plasma_r'
+        color_continuous_scale='plasma_r',
+        custom_data=['song_and_artist']
     )
     
     fig.update_layout(
@@ -269,6 +287,24 @@ def create_top_songs_chart(aggregates, top_n, analysis_type):
             showgrid=True,
             gridwidth=1,
             gridcolor='lightgray'
+        )
+    )
+    
+    # Show shortened labels on the axis. The bars stay keyed by the full
+    # "song - artist" text, so hover shows the full title and two titles that
+    # truncate identically can't merge into one bar.
+    fig.update_yaxes(
+        tickmode='array',
+        tickvals=top_songs['song_and_artist'].tolist(),
+        ticktext=top_songs['short_label'].tolist(),
+    )
+    # Plotly's default hover reuses the axis tick text (the shortened label), so
+    # build the tooltip from the full title instead.
+    fig.update_traces(
+        hovertemplate=(
+            "Song: %{customdata[0]}<br>"
+            + x_label + ": %{x}<br>"
+            + "Rank: %{marker.color}<extra></extra>"
         )
     )
     
@@ -311,6 +347,7 @@ def create_top_albums_chart(aggregates, top_n, analysis_type):
         labels={'value': x_label, 'album': 'Album'},
         color='rank',
         color_continuous_scale='plasma_r',
+        custom_data=['album'],
     )
     
     fig.update_layout(
@@ -323,6 +360,21 @@ def create_top_albums_chart(aggregates, top_n, analysis_type):
             showgrid=True,
             gridwidth=1,
             gridcolor='lightgray'
+        )
+    )
+    
+    # Shortened axis labels; bars stay keyed by the full album name (see songs chart)
+    fig.update_yaxes(
+        tickmode='array',
+        tickvals=chart_df['album'].tolist(),
+        ticktext=[truncate_label(a) for a in chart_df['album']],
+    )
+    # Hover from the full album name, not the shortened tick text
+    fig.update_traces(
+        hovertemplate=(
+            "Album: {customdata[0]}<br>"
+            + x_label + ": %{x}<br>"
+            + "Rank: %{marker.color}<extra></extra>"
         )
     )
     
@@ -893,6 +945,16 @@ def create_cumulative_song_chart(df, top_songs_data, top_n, frequency, analysis_
         category_orders={"song_and_artist": legend_order}
     )
     
+    # Shorten legend entries (title truncated to 50 chars, artist kept). Only the
+    # legend name changes; hover text still shows the full title.
+    short_names = dict(zip(
+        top_songs['song_and_artist'],
+        top_songs['master_metadata_track_name'].apply(truncate_label)
+        + ' - ' + top_songs['master_metadata_album_artist_name'],
+    ))
+    for trace in fig.data:
+        trace.name = short_names.get(trace.name, trace.name)
+    
     fig.update_layout(
         height=1200 if top_n > 30 else 600, 
         showlegend=True,
@@ -967,6 +1029,10 @@ def create_cumulative_album_chart(df, top_albums, top_n, frequency, analysis_typ
                 'master_metadata_album_album_name': 'Album'},
         category_orders={"master_metadata_album_album_name": legend_order}
     )
+    
+    # Shorten legend entries; hover text still shows the full album name
+    for trace in fig.data:
+        trace.name = truncate_label(trace.name)
     
     fig.update_layout(
         height=1200 if top_n > 30 else 600, 
