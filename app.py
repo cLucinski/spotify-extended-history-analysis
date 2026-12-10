@@ -1567,145 +1567,154 @@ def render_podcast_section(df, date_range, min_seconds, timeline_freq, top_n):
 def main():
     st.title("Spotify Extended Streaming History Reader")
 
-    # File upload section
-    st.sidebar.header("1. Upload Your Data")
+    # Main-area slot for the loading spinner/progress bar, so they don't render inside the sidebar expander
+    loading_area = st.container()
 
-    uploaded_files_raw = st.sidebar.file_uploader(
-        "Select Spotify JSON files, or just upload the zip Spotify sent you",
-        type=['json', 'zip'],
-        accept_multiple_files=True,
-        help="Upload your Streaming_History_Audio_*.json files individually, or upload the whole export zip (e.g. my_spotify_data.zip) and we'll pull the right files out automatically."
+    # Collapse the load controls once data has been loaded
+    # (user can still re-open the expander to change files/filters)
+    controls_expander = st.sidebar.expander(
+        "Load Data & Filters",
+        expanded=not st.session_state.get('data_loaded', False),
     )
+    with controls_expander:
+        st.subheader("1. Upload Your Data")
 
-    uploaded_files = extract_audio_files_from_uploads(uploaded_files_raw) if uploaded_files_raw else []
-
-    current_files_signature = (
-        tuple((f.name, f.size) for f in uploaded_files)
-        if uploaded_files else None
-    )
-
-    # Add minimum seconds filter in sidebar
-    st.sidebar.header("2. Data Filters")
-    min_seconds = st.sidebar.slider(
-        "Minimum play time (seconds)",
-        min_value=0,
-        max_value=120,
-        value=30,
-        help="Filter out tracks played for less than this many seconds"
-    )
-
-    # Time zone settings
-    st.sidebar.header("Time Zone")
-    tz_mode_label = st.sidebar.radio(
-        "Show times in",
-        list(TZ_MODE_LABELS.keys()),
-        help=(
-            "Spotify exports timestamps in UTC. 'Auto' uses each play's IP address "
-            "(IPv4 or IPv6) and country to work out where you were listening, using "
-            "a GeoIP database stored with the app. IP addresses are only looked up "
-            "inside the app and never sent to any third-party service; the only "
-            "download is the database file itself."
-        ),
-    )
-    tz_mode = TZ_MODE_LABELS[tz_mode_label]
-
-    tz_options = sorted(available_timezones())
-    default_tz = "UTC"
-    mmdb_path = None
-
-    if tz_mode in ("auto", "fixed"):
-        default_tz = st.sidebar.selectbox(
-            "Time zone" if tz_mode == "fixed" else "Fallback time zone (e.g. your home zone)",
-            tz_options,
-            index=tz_options.index("UTC") if "UTC" in tz_options else 0,
-            help=(
-                "Used for every play." if tz_mode == "fixed" else
-                "Used when a play's zone can't be determined from its IP address, and "
-                "the country has more than one zone."
-            ),
+        uploaded_files_raw = st.file_uploader(
+            "Select Spotify JSON files, or just upload the zip Spotify sent you",
+            type=['json', 'zip'],
+            accept_multiple_files=True,
+            help="Upload your Streaming_History_Audio_*.json files individually, or upload the whole export zip (e.g. my_spotify_data.zip) and we'll pull the right files out automatically."
         )
 
-    if tz_mode == "auto":
-        mmdb_path = st.sidebar.text_input(
-            "GeoIP database path (.mmdb)",
-            value=DEFAULT_GEOIP_PATH,
-            help=(
-                "Path to a GeoLite2-City.mmdb file. If it isn't there, the app "
-                "downloads it automatically the first time it's needed. Without a "
-                "database, Auto mode falls back to the country's time zone when it "
-                "only has one, otherwise to the fallback zone."
-            ),
-        ).strip() or None
-        if get_geoip_reader(mmdb_path) is None:
-            st.sidebar.warning(
-                "GeoIP database not found and could not be downloaded (or `geoip2` "
-                "isn't installed) — using country and fallback zone only."
-            )
-            mmdb_path = None
-        else:
-            st.sidebar.caption(
-                "This product includes GeoLite2 data created by MaxMind, "
-                "available from https://www.maxmind.com"
-            )
+        uploaded_files = extract_audio_files_from_uploads(uploaded_files_raw) if uploaded_files_raw else []
 
-    tz_settings = (tz_mode, default_tz, mmdb_path)
-
-    # Mark data stale if inputs changed
-    if (
-        st.session_state.last_uploaded_files != current_files_signature
-        or st.session_state.last_min_seconds != min_seconds
-        or st.session_state.last_tz_settings != tz_settings
-    ):
-        st.session_state.data_stale = True
-
-
-
-    if uploaded_files:
-        total_size = sum(file.size for file in uploaded_files) / (1024 * 1024)
-        st.sidebar.info(f"Selected {len(uploaded_files)} files ({total_size:.1f} MB)")
-
-        load_button = st.sidebar.button(
-            "Load and Process Data",
-            type="primary" if st.session_state.data_stale else "secondary"
+        current_files_signature = (
+            tuple((f.name, f.size) for f in uploaded_files)
+            if uploaded_files else None
         )
 
-        if load_button:
-            with st.spinner("Loading and processing your Spotify data..."):
-                df = load_data_optimized(
-                    uploaded_files, current_files_signature, min_seconds,
-                    tz_mode, default_tz, mmdb_path, st.session_state.session_id
+        # Add minimum seconds filter in sidebar
+        st.subheader("2. Data Filters")
+        min_seconds = st.slider(
+            "Minimum play time (seconds)",
+            min_value=0,
+            max_value=120,
+            value=30,
+            help="Filter out tracks played for less than this many seconds"
+        )
+
+        # Time zone settings
+        st.subheader("Time Zone")
+        tz_mode_label = st.radio(
+            "Show times in",
+            list(TZ_MODE_LABELS.keys()),
+            help=(
+                "Spotify exports timestamps in UTC. 'Auto' uses each play's IP address "
+                "(IPv4 or IPv6) and country to work out where you were listening, using "
+                "a GeoIP database stored with the app. IP addresses are only looked up "
+                "inside the app and never sent to any third-party service; the only "
+                "download is the database file itself."
+            ),
+        )
+        tz_mode = TZ_MODE_LABELS[tz_mode_label]
+
+        tz_options = sorted(available_timezones())
+        default_tz = "UTC"
+        mmdb_path = None
+
+        if tz_mode in ("auto", "fixed"):
+            default_tz = st.selectbox(
+                "Time zone" if tz_mode == "fixed" else "Fallback time zone (e.g. your home zone)",
+                tz_options,
+                index=tz_options.index("UTC") if "UTC" in tz_options else 0,
+                help=(
+                    "Used for every play." if tz_mode == "fixed" else
+                    "Used when a play's zone can't be determined from its IP address, and "
+                    "the country has more than one zone."
+                ),
+            )
+
+        if tz_mode == "auto":
+            mmdb_path = st.text_input(
+                "GeoIP database path (.mmdb)",
+                value=DEFAULT_GEOIP_PATH,
+                help=(
+                    "Path to a GeoLite2-City.mmdb file. If it isn't there, the app "
+                    "downloads it automatically the first time it's needed. Without a "
+                    "database, Auto mode falls back to the country's time zone when it "
+                    "only has one, otherwise to the fallback zone."
+                ),
+            ).strip() or None
+            if get_geoip_reader(mmdb_path) is None:
+                st.warning(
+                    "GeoIP database not found and could not be downloaded (or `geoip2` "
+                    "isn't installed) — using country and fallback zone only."
+                )
+                mmdb_path = None
+            else:
+                st.caption(
+                    "This product includes GeoLite2 data created by MaxMind, "
+                    "available from https://www.maxmind.com"
                 )
 
-            if df.empty:
-                st.error("No data could be loaded. Please check your files.")
-                return
+        tz_settings = (tz_mode, default_tz, mmdb_path)
 
-            st.session_state.df = df
-            st.session_state.data_loaded = True
-            st.session_state.min_seconds = min_seconds
+        # Mark data stale if inputs changed
+        if (
+            st.session_state.last_uploaded_files != current_files_signature
+            or st.session_state.last_min_seconds != min_seconds
+            or st.session_state.last_tz_settings != tz_settings
+        ):
+            st.session_state.data_stale = True
 
-            # Persist comparison values
-            st.session_state.last_uploaded_files = current_files_signature
-            st.session_state.last_min_seconds = min_seconds
-            st.session_state.last_tz_settings = tz_settings
-            st.session_state.data_key = (
-                st.session_state.session_id, current_files_signature, min_seconds, tz_settings
+
+
+        if uploaded_files:
+            total_size = sum(file.size for file in uploaded_files) / (1024 * 1024)
+            st.info(f"Selected {len(uploaded_files)} files ({total_size:.1f} MB)")
+
+            load_button = st.button(
+                "Load and Process Data",
+                type="primary" if st.session_state.data_stale else "secondary"
             )
-            st.session_state.data_stale = False
 
-            st.rerun()
+            if load_button:
+                with loading_area, st.spinner("Loading and processing your Spotify data..."):
+                    df = load_data_optimized(
+                        uploaded_files, current_files_signature, min_seconds,
+                        tz_mode, default_tz, mmdb_path, st.session_state.session_id
+                    )
 
-            # Show filtering info
-            st.success(f"✅ Successfully loaded {len(df):,} listening records (≥{min_seconds}s plays)!")
+                if df.empty:
+                    st.error("No data could be loaded. Please check your files.")
+                    return
 
-            # Quick summary
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                st.metric("Date Range", f"{df['date'].min()} to {df['date'].max()}")
-            with col2:
-                st.metric("Total Plays", f"{len(df):,}")
-            with col3:
-                st.metric("Unique Artists", f"{df['master_metadata_album_artist_name'].nunique():,}")
+                st.session_state.df = df
+                st.session_state.data_loaded = True
+                st.session_state.min_seconds = min_seconds
+
+                # Persist comparison values
+                st.session_state.last_uploaded_files = current_files_signature
+                st.session_state.last_min_seconds = min_seconds
+                st.session_state.last_tz_settings = tz_settings
+                st.session_state.data_key = (
+                    st.session_state.session_id, current_files_signature, min_seconds, tz_settings
+                )
+                st.session_state.data_stale = False
+
+                st.rerun()
+
+                # Show filtering info
+                st.success(f"✅ Successfully loaded {len(df):,} listening records (≥{min_seconds}s plays)!")
+
+                # Quick summary
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.metric("Date Range", f"{df['date'].min()} to {df['date'].max()}")
+                with col2:
+                    st.metric("Total Plays", f"{len(df):,}")
+                with col3:
+                    st.metric("Unique Artists", f"{df['master_metadata_album_artist_name'].nunique():,}")
 
     # Check if data is loaded
     if not st.session_state.get('data_loaded', False):
