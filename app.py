@@ -620,8 +620,13 @@ def _hour_bucket_pairs(df):
 def create_hour_kde_chart(df, title='Distribution of Listening Across Hours of Day',
                           bw_adjust=1.0, fill=True):
     """KDE of hours played by hour of day, weighted by time spent in each hour.
-    The KDE is wrapped periodically so the curve
-    doesn't falsely dip at 0h and 23h.
+
+    The 24-hour clock is treated as a circle: the curve is fitted to the real
+    data once (so the smoothing reflects your listening) and then summed 
+    over -24h/+24h shifts, so it is smooth across midnight and its area is 
+    exactly 1. 
+    Each hour's listening is placed at the middle of that hour. 
+    `bw_adjust` scales the automatic (Scott) smoothing: below 1 shows more detail, above 1 is smoother.
     """
     hours_arr, weights = _hour_bucket_pairs(df)
 
@@ -636,25 +641,41 @@ def create_hour_kde_chart(df, title='Distribution of Listening Across Hours of D
         )
         return fig
 
-    # Periodic wrap: duplicate samples at -24 and +24 so the KDE is smooth across
-    # midnight, then evaluate only on [0, 24).
     xs = np.linspace(0, 24, 400)
-    wrapped_x = np.concatenate([hours_arr - 24, hours_arr, hours_arr + 24])
-    wrapped_w = np.concatenate([weights, weights, weights])
+    shifts = (-48, -24, 0, 24, 48)  # wrap the circle: sum the curve over whole days
+    min_bw = 0.1                    # hours; narrower than the plot grid would give a spike
 
+    def _area(d):
+        return np.trapezoid(d, xs) if hasattr(np, "trapezoid") else np.trapz(d, xs)
+
+    # hours_arr holds the START of each hour bucket; use the bucket's middle.
+    centres = hours_arr.astype(float) + 0.5
+
+    density = None
     try:
-        kde = gaussian_kde(wrapped_x, weights=wrapped_w,
-                           bw_method='scott')
-        # bw_method='scott' scaled by bw_adjust for smoothing control
-        kde.set_bandwidth(kde.factor * bw_adjust)
-        density = kde(xs)
+        # Bandwidth comes from the real data (not from shifted copies of it).
+        kde = gaussian_kde(centres, weights=weights, bw_method='scott')
+        base_bw = float(np.sqrt(kde.covariance[0, 0]))   # automatic smoothing, in hours
+        if np.isfinite(base_bw) and base_bw >= min_bw:
+            kde.set_bandwidth(kde.factor * max(base_bw * bw_adjust, min_bw) / base_bw)
+            density = sum(kde(xs + s) for s in shifts)
+            if not (np.isfinite(_area(density)) and _area(density) > 0):
+                density = None
     except Exception:
-        # Degenerate case: all weight in one hour (zero variance) -> spike
-        density = np.zeros_like(xs)
-        density[np.argmin(np.abs(xs - hours_arr[0]))] = 1.0
+        density = None
 
-    # Raw KDE: density integrates to 1 over the 24h window.
-    y = density
+    if density is None:
+        # Degenerate case: (almost) all listening in a single hour, so there is
+        # nothing to smooth -> a narrow wrapped bump around the listening instead.
+        centre = float(np.average(centres, weights=weights))
+        sd = 0.5 * bw_adjust
+        density = sum(
+            np.exp(-0.5 * ((xs + s - centre) / sd) ** 2) / (sd * np.sqrt(2 * np.pi))
+            for s in shifts
+        )
+
+    # Normalise so the area under the curve over the 24h day is exactly 1.
+    y = density / _area(density)
 
     fig.add_trace(go.Scatter(
         x=xs, y=y, mode='lines',
@@ -1817,11 +1838,11 @@ def main():
     # ============================================================================
 
     # Display charts in tabs
-    tab1, tab2, tab3, tab4, tab5, tab6, tab_heatmap, tab7 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab_heatmap = st.tabs([
         "📊 Timeline", "🎤 Top Artists", "🎵 Top Songs",
         "💽 Top Albums", 
         # "👨‍🎤 Artist Timeline",
-        "🎙 Podcasts", "📋 Summary", "🔥 Listening Heatmap", "🎨 Top Albums - Art"
+        "🎙 Podcasts", "📋 Summary", "🎨 Top Albums - Art", "🔥 Listening Heatmap"
     ])
 
     with tab1:
@@ -2045,81 +2066,6 @@ def main():
                 hour_fig.update_layout(height=400)
                 show_chart(hour_fig)
     
-    with tab_heatmap:
-        st.subheader("🔥 When Do You Listen?")
-
-        heat = aggregates['weekday_hour_hours']
-        fdf_heat = aggregates['filtered_df']
-
-        if heat.sum() == 0:
-            st.info("No listening data in the current filter.")
-        else:
-            utc_only = (
-                'tz_source' in fdf_heat.columns
-                and fdf_heat['tz_source'].eq('UTC mode (no conversion)').all()
-            )
-            st.caption(
-                f"Total hours of music played in each day-and-hour slot, using "
-                f"{'UTC' if utc_only else 'local'} time. Plays that cross an hour "
-                "boundary are split between the hours they covered. Respects the "
-                "date range and artist filters in the sidebar."
-            )
-
-            week_start_label = st.radio(
-                "Week runs",
-                ["Monday – Sunday", "Sunday – Saturday"],
-                horizontal=True,
-                key="heatmap_week_start",
-            )
-            week_start = "Monday" if week_start_label.startswith("Monday") else "Sunday"
-
-            show_chart(create_weekday_hour_heatmap(heat, week_start=week_start))
-
-            show_highlight_metrics(heat)
-
-            total_hours = aggregates['filtered_df']['hours_played'].sum()
-            st.metric("Total Playtime in Filter", f"{total_hours:.2f} hours")
-
-            with st.expander("View as 3D surface"):
-                st.caption(
-                    "Peaks are your busiest day-and-hour slots; valleys are quiet ones. "
-                    "Drag to rotate, scroll to zoom. The 2D heatmap above is easier to read "
-                    "exact values from. This is mainly for shape/impact."
-                )
-                show_chart(create_3d_weekday_hour_heatmap(heat, week_start=week_start))
-
-            # Hour-of-day and day-of-week totals
-            st.subheader("Totals by hour and by day")
-            
-            # Toggle for the average line
-            show_avg_lines = st.toggle(
-                "Show average line", 
-                value=False,
-                help="Overlay a dashed red line showing the average hours played per hour/day slot."
-            )
-            
-            col1, col2 = st.columns(2)
-            with col1:
-                show_chart(
-                    create_hour_of_day_chart(heat, show_avg=show_avg_lines), 
-                    use_container_width=True
-                )
-            with col2:
-                show_chart(
-                    create_day_of_week_chart(heat, week_start=week_start, show_avg=show_avg_lines), 
-                    use_container_width=True
-                )
-
-            st.subheader("Listening distribution across the day")
-            st.markdown(
-                ":green[**KDE (kernel density estimate)**]",
-                help="**How to read this:** a smoothed curve of when your listening time happens.  \n"
-                    "The y-axis is **probability density per hour**; the area under the curve sums to 1 "
-                    "(100% of listening time), so a taller point means listening time concentrates there. "
-                    "The curve wraps across midnight, so quiet overnight hours appear as a genuine dip, not an edge artifact."
-            )
-            show_chart(create_hour_kde_chart(fdf_heat))
-
     with tab7:
         st.subheader("🎨 Top Albums - Cover Gallery")
         
@@ -2249,6 +2195,90 @@ def main():
                                 type="primary",
                                 key="download_zip"
                             )
+
+    with tab_heatmap:
+            st.subheader("🔥 When Do You Listen?")
+    
+            heat = aggregates['weekday_hour_hours']
+            fdf_heat = aggregates['filtered_df']
+    
+            if heat.sum() == 0:
+                st.info("No listening data in the current filter.")
+            else:
+                utc_only = (
+                    'tz_source' in fdf_heat.columns
+                    and fdf_heat['tz_source'].eq('UTC mode (no conversion)').all()
+                )
+                st.caption(
+                    f"Total hours of music played in each day-and-hour slot, using "
+                    f"{'UTC' if utc_only else 'local'} time. Plays that cross an hour "
+                    "boundary are split between the hours they covered. Respects the "
+                    "date range and artist filters in the sidebar."
+                )
+    
+                week_start_label = st.radio(
+                    "Week runs",
+                    ["Monday – Sunday", "Sunday – Saturday"],
+                    horizontal=True,
+                    key="heatmap_week_start",
+                )
+                week_start = "Monday" if week_start_label.startswith("Monday") else "Sunday"
+    
+                show_chart(create_weekday_hour_heatmap(heat, week_start=week_start))
+    
+                show_highlight_metrics(heat)
+    
+                total_hours = aggregates['filtered_df']['hours_played'].sum()
+                st.metric("Total Playtime in Filter", f"{total_hours:.2f} hours")
+    
+                with st.expander("View as 3D surface"):
+                    st.caption(
+                        "Peaks are your busiest day-and-hour slots; valleys are quiet ones. "
+                        "Drag to rotate, scroll to zoom. The 2D heatmap above is easier to read "
+                        "exact values from. This is mainly for shape/impact."
+                    )
+                    show_chart(create_3d_weekday_hour_heatmap(heat, week_start=week_start))
+    
+                # Hour-of-day and day-of-week totals
+                st.subheader("Totals by hour and by day")
+                
+                # Toggle for the average line
+                show_avg_lines = st.toggle(
+                    "Show average line", 
+                    value=False,
+                    help="Overlay a dashed red line showing the average hours played per hour/day slot."
+                )
+                
+                col1, col2 = st.columns(2)
+                with col1:
+                    show_chart(
+                        create_hour_of_day_chart(heat, show_avg=show_avg_lines), 
+                        use_container_width=True
+                    )
+                with col2:
+                    show_chart(
+                        create_day_of_week_chart(heat, week_start=week_start, show_avg=show_avg_lines), 
+                        use_container_width=True
+                    )
+    
+                st.subheader("Listening distribution across the day")
+                st.markdown(
+                    ":green[**KDE (kernel density estimate)**]",
+                    help="**How to read this:** a smoothed curve of when your listening time happens.  \n"
+                        "The y-axis is **probability density per hour**; the area under the curve sums to 1 "
+                        "(100% of listening time), so a taller point means listening time concentrates there. "
+                        "The curve wraps across midnight, so quiet overnight hours appear as a genuine dip, not an edge artifact."
+                )
+                kde_smoothing = st.slider(
+                    "Smoothing",
+                    min_value=0.75, max_value=3.0, value=1.0, step=0.25,
+                    format="%.2fx",
+                    help="1.00x is the automatic setting. Lower values show more detail "
+                         "(and more noise); higher values give a smoother curve.",
+                    key="kde_smoothing",
+                )
+                show_chart(create_hour_kde_chart(fdf_heat, bw_adjust=kde_smoothing))
+    
 
 # Initialize session state variables if they don't exist
 if 'data_loaded' not in st.session_state:
