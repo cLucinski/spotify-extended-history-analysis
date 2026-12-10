@@ -1568,6 +1568,19 @@ def render_podcast_section(df, date_range, min_seconds, timeline_freq, top_n):
 def main():
     st.title("Spotify Extended Streaming History Reader")
 
+    # Hide the date picker's built-in "Choose a date range" dropdown (Past Week, Past Month, ...). 
+    # Streamlit has no option for this and those presets are relative to today's date, not the end of the data; 
+    # the sidebar has its own presets instead. 
+    # The calendar popover renders outside the sidebar, so this has to be a global rule. 
+    # It matches the dropdown by its aria-label.
+    st.html("""
+    <style>
+    [data-baseweb="calendar"] div:has(> [data-baseweb="form-control-container"]):has([aria-label="Choose a date range"]) {
+        display: none !important;
+    }
+    </style>
+    """)
+
     # Main-area slot for the loading spinner/progress bar, so they don't render inside the sidebar expander
     loading_area = st.container()
 
