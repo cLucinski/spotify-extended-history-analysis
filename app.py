@@ -463,6 +463,12 @@ def create_weekday_hour_heatmap(matrix, title='Hours played by day and hour', we
     return fig
 
 
+# Light source shared by the 3D charts. Position is in Plotly scene coordinates
+# (range +/-100000): up high, slightly off to one side. Ambient is overall brightness.
+LIGHT_3D_POSITION = dict(x=40000, y=-40000, z=100000)
+LIGHT_3D_AMBIENT = 0.7
+
+
 def create_3d_weekday_hour_heatmap(matrix, title='3D Hours played by day and hour', week_start='Sunday'):
     """3D surface plot of hours played: x = hour of day, y = day of week, z = hours.
 
@@ -480,6 +486,8 @@ def create_3d_weekday_hour_heatmap(matrix, title='3D Hours played by day and hou
             y=day_names,
             colorscale='plasma',
             colorbar=dict(title='Hours'),
+            lighting=dict(ambient=LIGHT_3D_AMBIENT),
+            lightposition=dict(LIGHT_3D_POSITION),
             hovertemplate=(
                 '%{y}, %{x}<br>'
                 '%{z:.2f} hours played<extra></extra>'
@@ -498,6 +506,95 @@ def create_3d_weekday_hour_heatmap(matrix, title='3D Hours played by day and hou
             camera=dict(
                 eye=dict(x=1.2, y=-1.6, z=1.0),  # angled view so peaks are visible
                 center=dict(x=0, y=0, z=-0.25)
+            ),
+        ),
+    )
+    return fig
+
+
+# The 12 triangles of a box, as indices into its 8 corners:
+#   0-3 = bottom corners, 4-7 = the same corners at the top
+#   (x0,y0) (x1,y0) (x1,y1) (x0,y1). Every triangle is wound so it faces OUTWARD,
+#   which is what makes lighting/shading consistent across all six sides.
+_BAR_FACES = np.array([
+    (0, 2, 1), (0, 3, 2),   # bottom
+    (4, 5, 6), (4, 6, 7),   # top
+    (0, 1, 5), (0, 5, 4),   # front  (low y)
+    (3, 7, 6), (3, 6, 2),   # back   (high y)
+    (0, 4, 7), (0, 7, 3),   # left   (low x)
+    (1, 2, 6), (1, 6, 5),   # right  (high x)
+])
+
+
+def create_3d_bar_weekday_hour_heatmap(matrix, title='3D Hours played by day and hour',
+                                       week_start='Sunday', bar_width=0.8):
+    """3D bar chart of hours played: x = hour of day, y = day of week, height = hours.
+
+    Plotly has no native 3D bar trace, so all bars are drawn as boxes inside one
+    Mesh3d trace (8 corners + 12 triangles per bar). Bar height and colour both
+    show hours played. Slots with no listening are left empty.
+
+    `matrix` is a 7x24 array of hours played (row 0 = Sunday, col 0 = midnight).
+    `week_start` is 'Sunday' (Sunday..Saturday) or 'Monday' (Monday..Sunday).
+    """
+    order = list(range(7)) if week_start == 'Sunday' else [1, 2, 3, 4, 5, 6, 0]
+    matrix = np.asarray(matrix, dtype=float)[order]
+    day_names = [WEEKDAY_NAMES[i] for i in order]
+
+    day_idx, hour_idx = np.nonzero(matrix > 0)       # only draw slots that have listening
+    heights = matrix[day_idx, hour_idx]
+    n = len(heights)
+    half = bar_width / 2
+
+    x0, x1 = hour_idx - half, hour_idx + half
+    y0, y1 = day_idx - half, day_idx + half
+    zero = np.zeros(n)
+    # corners of every bar, shape (n, 8), in the order _BAR_FACES expects
+    xs = np.stack([x0, x1, x1, x0, x0, x1, x1, x0], axis=1)
+    ys = np.stack([y0, y0, y1, y1, y0, y0, y1, y1], axis=1)
+    zs = np.stack([zero, zero, zero, zero, heights, heights, heights, heights], axis=1)
+
+    # triangle corner indices, shifted by 8 per bar
+    tri = (_BAR_FACES[None, :, :] + (np.arange(n) * 8)[:, None, None]).reshape(-1, 3)
+
+    hover = [f"{day_names[d]}, {HOUR_LABELS[h]}<br>{v:.2f} hours played"
+             for d, h, v in zip(day_idx, hour_idx, heights)]
+
+    fig = go.Figure(data=[
+        go.Mesh3d(
+            x=xs.ravel(), y=ys.ravel(), z=zs.ravel(),
+            i=tri[:, 0], j=tri[:, 1], k=tri[:, 2],
+            intensity=np.repeat(heights, 8),          # one colour per bar
+            intensitymode='vertex',
+            colorscale='plasma',
+            cmin=0,
+            cmax=float(matrix.max()) if matrix.size else 1.0,
+            colorbar=dict(title='Hours'),
+            flatshading=True,
+            lighting=dict(ambient=LIGHT_3D_AMBIENT, diffuse=0.8, specular=0.05, roughness=0.9),
+            lightposition=dict(LIGHT_3D_POSITION),
+            text=np.repeat(hover, 8),
+            hovertemplate='%{text}<extra></extra>',
+        )
+    ])
+
+    fig.update_layout(
+        title=dict(text=title, x=0, xanchor='left'),
+        height=650,
+        margin=dict(t=0, l=0, r=0, b=0),
+        scene=dict(
+            xaxis=dict(title='Hour of day', tickmode='array',
+                       tickvals=list(range(24)), ticktext=HOUR_LABELS, tickangle=-45),
+            yaxis=dict(title='Day of week', tickmode='array',
+                       tickvals=list(range(7)), ticktext=day_names, autorange='reversed'),
+            zaxis=dict(title='Hours played', rangemode='tozero'),
+            aspectmode='manual',
+            aspectratio=dict(x=2.4, y=1.1, z=0.9),
+            camera=dict(
+                # Same viewing direction as the surface plot, but 30% further away
+                # because this scene is wider and was getting cropped.
+                eye=dict(x=1.56, y=-2.08, z=1.3),
+                center=dict(x=0, y=0, z=-0.25),
             ),
         ),
     )
@@ -2376,6 +2473,14 @@ def main():
                         "exact values from. This is mainly for shape/impact."
                     )
                     show_chart(create_3d_weekday_hour_heatmap(heat, week_start=week_start))
+
+                with st.expander("View as 3D bars"):
+                    st.caption(
+                        "The same data as bars: height and colour both show hours played, so "
+                        "your busiest day-and-hour slots stand tallest. Slots with no listening "
+                        "are left empty. Drag to rotate, scroll to zoom."
+                    )
+                    show_chart(create_3d_bar_weekday_hour_heatmap(heat, week_start=week_start))
     
                 # Hour-of-day and day-of-week totals
                 st.subheader("Totals by hour and by day")
