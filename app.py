@@ -500,7 +500,7 @@ def create_3d_weekday_hour_heatmap(matrix, title='3D Hours played by day and hou
         height=650,
         margin=dict(t=0, l=0, r=0, b=0),
         scene=dict(
-            xaxis=dict(title='Hour of day', tickangle=-45),
+            xaxis=dict(title='Hour of day'),
             yaxis=dict(title='Day of week', autorange='reversed'),
             zaxis=dict(title='Hours played'),
             camera=dict(
@@ -584,7 +584,7 @@ def create_3d_bar_weekday_hour_heatmap(matrix, title='3D Hours played by day and
         margin=dict(t=0, l=0, r=0, b=0),
         scene=dict(
             xaxis=dict(title='Hour of day', tickmode='array',
-                       tickvals=list(range(24)), ticktext=HOUR_LABELS, tickangle=-45),
+                       tickvals=list(range(24)), ticktext=HOUR_LABELS),
             yaxis=dict(title='Day of week', tickmode='array',
                        tickvals=list(range(7)), ticktext=day_names, autorange='reversed'),
             zaxis=dict(title='Hours played', rangemode='tozero'),
